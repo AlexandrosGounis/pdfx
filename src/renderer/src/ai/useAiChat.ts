@@ -22,7 +22,7 @@ const MAX_STEPS = 12
 const noKeyHint = (config: AiConfig): string =>
   config.provider === 'mock'
     ? ''
-    : `No ${config.provider} API key found. Set ${PROVIDER_KEY_VARS[config.provider]} in .dev.vars at the project root, then restart the dev server (values are read at startup).`
+    : `No ${config.provider} API key found. Set ${PROVIDER_KEY_VARS[config.provider]} (or PDFX_AI_BASE_URL for a local OpenAI-compatible endpoint) in .dev.vars at the project root, then restart the dev server (values are read at startup).`
 
 const message = (
   role: AiChatMessage['role'],

@@ -1,7 +1,7 @@
 import { resolve } from 'path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
-import { devVarsDefine } from './dev-vars'
+import { cspWithAiBase, devVarsDefine } from './dev-vars'
 
 export default defineConfig(({ command }) => ({
   main: {
@@ -40,6 +40,12 @@ export default defineConfig(({ command }) => ({
     worker: {
       format: 'es'
     },
-    plugins: [react()]
+    plugins: [
+      react(),
+      {
+        name: 'ai-base-csp',
+        transformIndexHtml: (html: string) => cspWithAiBase(html, __dirname)
+      }
+    ]
   }
 }))

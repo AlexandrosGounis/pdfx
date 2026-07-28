@@ -10,6 +10,7 @@ export interface AiConfig {
   provider: AiProvider
   model: string
   apiKey: string
+  baseURL: string
   ready: boolean
 }
 
@@ -39,18 +40,24 @@ export function resolveAiConfig(): AiConfig {
   const override = env(window.localStorage.getItem(PROVIDER_OVERRIDE_KEY) ?? undefined)
   const requested = override || env(import.meta.env.PDFX_AI_PROVIDER) || 'anthropic'
   if (requested === 'mock') {
-    return { provider: 'mock', model: 'pdfx-mock', apiKey: '', ready: true }
+    return { provider: 'mock', model: 'pdfx-mock', apiKey: '', baseURL: '', ready: true }
   }
   const provider: Exclude<AiProvider, 'mock'> =
     requested === 'openai' || requested === 'google' ? requested : 'anthropic'
   const apiKey = providerKey(provider)
   const model = env(import.meta.env.PDFX_AI_MODEL) || DEFAULT_MODELS[provider]
-  return { provider, model, apiKey, ready: apiKey.length > 0 }
+  const baseURL = provider === 'openai' ? env(import.meta.env.PDFX_AI_BASE_URL) : ''
+  // A custom endpoint may need no credential at all (Ollama, an unauthenticated proxy).
+  return { provider, model, apiKey, baseURL, ready: apiKey.length > 0 || baseURL.length > 0 }
 }
 
 export function createAiModel(config: AiConfig): LanguageModel {
   if (config.provider === 'mock') return createMockModel()
   if (config.provider === 'openai') {
+    if (config.baseURL) {
+      // Custom OpenAI-compatible endpoints speak Chat Completions, not the Responses API.
+      return createOpenAI({ apiKey: config.apiKey, baseURL: config.baseURL }).chat(config.model)
+    }
     return createOpenAI({ apiKey: config.apiKey })(config.model)
   }
   if (config.provider === 'google') {

@@ -2,7 +2,7 @@ import { resolve } from 'path'
 import { defineConfig, loadEnv, type HtmlTagDescriptor } from 'vite'
 import react from '@vitejs/plugin-react'
 import type { AtRule } from 'postcss'
-import { devVarsDefine } from './dev-vars'
+import { cspWithAiBase, devVarsDefine } from './dev-vars'
 
 const siteTags = (siteUrl: string): HtmlTagDescriptor[] => [
   { tag: 'meta', attrs: { property: 'og:url', content: `${siteUrl}/` }, injectTo: 'head' },
@@ -67,7 +67,10 @@ export default defineConfig(({ mode, command }) => {
       {
         name: 'web-html',
         transformIndexHtml: (html: string) => ({
-          html: html.replace("connect-src 'self'", "connect-src 'self' https://api.github.com"),
+          html: cspWithAiBase(
+            html.replace("connect-src 'self'", "connect-src 'self' https://api.github.com"),
+            __dirname
+          ),
           tags: siteUrl ? siteTags(siteUrl) : []
         })
       }
