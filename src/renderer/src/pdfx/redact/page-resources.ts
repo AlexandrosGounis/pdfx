@@ -1,8 +1,9 @@
-import { PDFName, PDFRawStream } from 'pdf-lib'
+import { PDFName, PDFRawStream, decodePDFRawStream } from 'pdf-lib'
 import type { PDFArray, PDFContext, PDFDict, PDFPage } from 'pdf-lib'
 import { intersectionArea } from './geometry'
 import type { Box, Matrix } from './geometry'
 import { asArray, asDict, asName, asNumber, resolve } from './lookup'
+import { tokenizeContent } from './tokens'
 import type { XObjectInfo } from './xobjects'
 
 const name = PDFName.of.bind(PDFName)
@@ -76,6 +77,35 @@ export function stripHiddenProps(context: PDFContext, resources: PDFDict | undef
   }
 }
 
+const TEXT_OPS = new Set(['Tj', 'TJ', "'", '"'])
+// Operators that can reach text without naming it here: a colour set from a tiling pattern,
+// a soft mask installed through an ExtGState, or a nested form. Any of them means "unknown".
+const INDIRECT_OPS = new Set(['Do', 'scn', 'SCN', 'gs', 'sh'])
+
+/**
+ * Whether a form XObject paints text, directly or through a nested XObject. Undefined when the
+ * stream cannot be read or tokenized — callers must treat that as "assume it does", since the
+ * point of the question is deciding whether the form is safe to leave untouched.
+ */
+function formDrawsText(stream: PDFRawStream): boolean | undefined {
+  let decoded: Uint8Array
+  try {
+    decoded = decodePDFRawStream(stream).decode()
+  } catch {
+    return undefined
+  }
+  const tokens = tokenizeContent(decoded)
+  if (!tokens) return undefined
+  for (const token of tokens) {
+    if (token.type !== 'op') continue
+    if (TEXT_OPS.has(token.value)) return true
+    // Resolving these would mean walking the whole resource graph, i.e. duplicating the
+    // scrubber. Report unknown rather than claim the form is proven text-free.
+    if (INDIRECT_OPS.has(token.value)) return undefined
+  }
+  return false
+}
+
 export function parseXObjects(
   context: PDFContext,
   resources: PDFDict | undefined
@@ -99,7 +129,8 @@ export function parseXObjects(
           ? {
               kind: 'form',
               bbox: [bbox[0], bbox[1], bbox[2], bbox[3]],
-              matrix: matrix ? (matrix as Matrix) : undefined
+              matrix: matrix ? (matrix as Matrix) : undefined,
+              drawsText: formDrawsText(stream)
             }
           : { kind: 'other' }
       )

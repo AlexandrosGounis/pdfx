@@ -16,6 +16,8 @@ export interface FitInput {
   text: string
   picked: PickedFont
   inkRect: Box
+  /** Colour sampled from the rendered page, used when the content stream yields none. */
+  sampledColor?: FillColor | null
 }
 
 export interface FittedSegment {
@@ -61,9 +63,24 @@ const EMPTY_INK: SegmentInk = {
   y2: null
 }
 
-function segmentInk(glyphs: RemovedGlyphInfo[], rect: Box): SegmentInk {
+/**
+ * True when the removed glyphs cannot tell us what colour to repaint in — either none were
+ * removed (the cover path) or none of them carried a fill colour. Callers use this to decide
+ * whether sampling the rendered page is worth the rasterize.
+ */
+export function needsSampledColor(glyphs: RemovedGlyphInfo[], rect: Box): boolean {
   const inside = glyphs.filter((g) => inRect(g, rect))
-  if (inside.length === 0) return EMPTY_INK
+  return inside.length === 0 || inside.every((g) => g.color === null)
+}
+
+function segmentInk(
+  glyphs: RemovedGlyphInfo[],
+  rect: Box,
+  sampled?: FillColor | null
+): SegmentInk {
+  const fallback = sampled ?? DEFAULT_TEXT
+  const inside = glyphs.filter((g) => inRect(g, rect))
+  if (inside.length === 0) return { ...EMPTY_INK, color: fallback }
   const x1 = Math.min(...inside.map((g) => g.box.x))
   const x2 = Math.max(...inside.map((g) => g.box.x + g.box.w))
   const y1 = Math.min(...inside.map((g) => g.box.y))
@@ -71,13 +88,13 @@ function segmentInk(glyphs: RemovedGlyphInfo[], rect: Box): SegmentInk {
   const caps = inside.map((g) => g.capHeightPts).filter((c): c is number => c !== null)
   const counts = new Map<string, { color: FillColor; count: number }>()
   for (const glyph of inside) {
-    const color = glyph.color ?? DEFAULT_TEXT
+    const color = glyph.color ?? fallback
     const key = color.map((c) => c.toFixed(2)).join(',')
     const entry = counts.get(key)
     if (entry) entry.count++
     else counts.set(key, { color, count: 1 })
   }
-  let color = DEFAULT_TEXT
+  let color = fallback
   let best = 0
   for (const entry of counts.values()) {
     if (entry.count > best) {
@@ -138,7 +155,7 @@ export function fitSegments(
   context: FitContext = {}
 ): FittedSegment[] {
   const measured: Measured[] = inputs.map((input) => {
-    const ink = segmentInk(glyphs, input.inkRect)
+    const ink = segmentInk(glyphs, input.inkRect, input.sampledColor)
     const optical = opticalSize(input, ink)
     let envelope = ink.widthPts ?? (input.segment.widthPts > 0 ? input.segment.widthPts : null)
     const natural = safeWidth(input.picked.font, input.text, optical)

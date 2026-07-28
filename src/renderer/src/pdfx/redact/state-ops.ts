@@ -49,6 +49,9 @@ export function applyStateOp(state: TextState, op: string, operands: Operand[]):
     case 'Ts':
       if (operands.length === 1) state.rise = n[0] || 0
       return true
+    case 'Tr':
+      if (operands.length === 1) state.renderMode = Number.isNaN(n[0]) ? 0 : n[0]
+      return true
     case 'rg':
       state.fillColor = validNums(3) ? [n[0], n[1], n[2]] : null
       return true

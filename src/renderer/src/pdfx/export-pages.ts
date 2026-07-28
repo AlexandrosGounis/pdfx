@@ -23,7 +23,7 @@ async function preparePage(
   filledBytes?: Uint8Array
 ): Promise<ExportPage> {
   if (marks?.some((m) => m.kind === 'redact')) {
-    const surgical = await buildRedactedSourcePage(page, marks, filledBytes)
+    const surgical = await buildRedactedSourcePage(page, marks, filledBytes, { mode: 'redact' })
     if (surgical) return surgical
     return rasterizeMarkedPage(page, marks, filledBytes)
   }

@@ -1,4 +1,5 @@
 import { tokenizeContent, INLINE_IMAGE_OP } from './tokens'
+import { intersectionArea } from './geometry'
 import type { Box } from './geometry'
 import type { FontWidths } from './fonts'
 import { OperandCollector, operandFromToken, operandNumbers } from './operands'
@@ -18,6 +19,8 @@ export interface RemovedGlyphInfo {
   box: Box
   color: FillColor | null
   capHeightPts: number | null
+  /** Drawn with text render mode 3, i.e. invisible: an OCR layer over a scanned image. */
+  invisible: boolean
 }
 
 export interface ScrubOptions {
@@ -26,6 +29,9 @@ export interface ScrubOptions {
   hiddenProps: Set<string>
   rects: Box[]
   onRemovedGlyph?: (glyph: RemovedGlyphInfo) => void
+  /** Keep artwork that merely sits under the rects. Safe only for callers that repaint the
+   *  text themselves rather than redacting what is underneath — see xobjectFailure. */
+  allowUnderlyingXObjects?: boolean
 }
 
 export type ScrubResult =
@@ -43,15 +49,22 @@ export function scrubContent(data: Uint8Array, opts: ScrubOptions): ScrubResult 
   const marked = new MarkedContentTracker(opts.hiddenProps)
   const edits: Edit[] = []
   let removed = 0
+  // Paint-order bookkeeping: which rects have already lost glyphs. Anything drawn after that
+  // sits on top of the text rather than under it — see isUnderlying in xobjects.ts.
+  const paintedOver: boolean[] = opts.rects.map(() => false)
   const onGlyphRemoved = (box: Box): void => {
     removed++
+    for (const [i, rect] of opts.rects.entries()) {
+      if (intersectionArea(box, rect) > 1e-6) paintedOver[i] = true
+    }
     marked.markDirty()
     opts.onRemovedGlyph?.({
       box,
       color: state.fillColor,
       capHeightPts: state.font?.capHeight
         ? (state.font.capHeight / 1000) * state.size * state.verticalScale()
-        : null
+        : null,
+      invisible: state.renderMode === 3
     })
   }
   const show = (bytes: Uint8Array, segments: Segment[]): ShowTextOutcome =>
@@ -127,10 +140,22 @@ export function scrubContent(data: Uint8Array, opts: ScrubOptions): ScrubResult 
       if (changed) edits.push({ start, end, text: segmentsToTj(segments) })
     } else if (op === 'Do' && operands.length === 1 && operands[0].kind === 'name') {
       const info = opts.xobjects.get(operands[0].value)
-      const problem = xobjectFailure(info, operands[0].value, state.ctm, opts.rects)
+      const problem = xobjectFailure(
+        info,
+        operands[0].value,
+        state.ctm,
+        opts.rects,
+        opts.allowUnderlyingXObjects,
+        paintedOver
+      )
       if (problem) return failure(problem)
     } else if (op === INLINE_IMAGE_OP) {
-      const problem = inlineImageFailure(state.ctm, opts.rects)
+      const problem = inlineImageFailure(
+        state.ctm,
+        opts.rects,
+        opts.allowUnderlyingXObjects,
+        paintedOver
+      )
       if (problem) return failure(problem)
     } else if (op === 'BMC') {
       marked.beginPlain(start, end)

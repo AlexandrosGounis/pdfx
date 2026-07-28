@@ -21,7 +21,16 @@ const fail = (reason: string): never => {
   throw new Unsupported(reason)
 }
 
+/**
+ * 'redact' permanently removes what is under the rects and must never leave overlapping
+ * artwork behind — that artwork can be the secret. 'repaint' deletes glyph bytes and draws
+ * replacement text, so underlying artwork is the page background and has to survive.
+ * Stated explicitly at every call site: defaulting this is how a redaction leak gets shipped.
+ */
+export type RedactMode = 'redact' | 'repaint'
+
 export interface RedactPageOptions {
+  mode: RedactMode
   allowAnnotations?: boolean
   onRemovedGlyph?: ScrubOptions['onRemovedGlyph']
 }
@@ -29,8 +38,8 @@ export interface RedactPageOptions {
 export async function buildRedactedSourcePage(
   entry: PageEntry,
   marks: Mark[],
-  filledBytes?: Uint8Array,
-  options: RedactPageOptions = {}
+  filledBytes: Uint8Array | undefined,
+  options: RedactPageOptions
 ): Promise<SourceExportPage | null> {
   try {
     return await attempt(entry, marks, filledBytes, options)
@@ -78,7 +87,8 @@ async function attempt(
     xobjects: parseXObjects(context, resources),
     hiddenProps: collectHiddenProps(context, resources),
     rects,
-    onRemovedGlyph: options.onRemovedGlyph
+    onRemovedGlyph: options.onRemovedGlyph,
+    allowUnderlyingXObjects: options.mode === 'repaint'
   })
   if (!result.ok) return fail(result.reason)
   if (result.removed === 0) return fail('no glyphs found under redaction')

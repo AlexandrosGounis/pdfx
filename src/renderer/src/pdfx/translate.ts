@@ -7,11 +7,14 @@ import { buildRedactedSourcePage } from './redact'
 import type { RemovedGlyphInfo } from './redact/scrub'
 import { normalizeRotation, visualPointToUser, visualRectToUser } from './redact/geometry'
 import { createFontPicker } from './translate-fonts'
-import { fitSegments } from './translate-fit'
+import { fitSegments, needsSampledColor } from './translate-fit'
 import type { FitContext, FitInput, FittedSegment } from './translate-fit'
 import { buildOccupancy } from './translate-occupancy'
+import { buildSampler } from './translate-sample'
+import type { PageSampler } from './translate-sample'
 
-const COVER_COLOR = rgb(1, 1, 1)
+// Used only when the page cannot be sampled at all; a sampled background is always preferred.
+const COVER_FALLBACK = rgb(1, 1, 1)
 
 export interface SegmentReplacement {
   segment: PageSegment
@@ -22,6 +25,8 @@ interface ScrubbedPage {
   doc: PDFDocument
   glyphs: RemovedGlyphInfo[]
   bytes: Uint8Array | null
+  /** Built when the cover path needed it; reused rather than rasterizing the page twice. */
+  sampler: PageSampler | null
 }
 
 async function copySinglePage(entry: PageEntry): Promise<PDFDocument> {
@@ -32,6 +37,14 @@ async function copySinglePage(entry: PageEntry): Promise<PDFDocument> {
   return temp
 }
 
+/**
+ * Samples the page as the reader sees it, straight from the document already open for this
+ * entry: a fresh parse would cost a full document load, and a pdf-lib copy would leave the
+ * catalog's /OCProperties behind, making layers the reader has hidden show up in the sample.
+ */
+const samplePage = (entry: PageEntry): Promise<PageSampler | null> =>
+  buildSampler(entry.source.pdf, entry.pageIndex + 1)
+
 async function scrubbedPageDoc(
   entry: PageEntry,
   rects: MarkRect[],
@@ -41,28 +54,42 @@ async function scrubbedPageDoc(
     const glyphs: RemovedGlyphInfo[] = []
     const marks: Mark[] = [{ id: crypto.randomUUID(), kind: 'redact', color: 'black', rects }]
     const scrubbed = await buildRedactedSourcePage(entry, marks, undefined, {
+      // Repaint, not redaction: the text is replaced, so artwork under the rects must survive.
+      mode: 'repaint',
       allowAnnotations: true,
       onRemovedGlyph: (glyph) => glyphs.push(glyph)
     })
-    if (scrubbed) {
-      return { doc: await PDFDocument.load(scrubbed.bytes), glyphs, bytes: scrubbed.bytes }
+    // Invisible text (Tr 3) is an OCR layer laid over a scan: the words the reader sees are
+    // pixels in the image, not the glyphs just deleted. Editing the content stream would strip
+    // the searchable layer, leave the scanned words on the page, and stack the translation on
+    // top of them — so fall through and cover the area instead.
+    if (scrubbed && !glyphs.some((glyph) => glyph.invisible)) {
+      return {
+        doc: await PDFDocument.load(scrubbed.bytes),
+        glyphs,
+        bytes: scrubbed.bytes,
+        sampler: null
+      }
     }
   }
   const doc = await copySinglePage(entry)
   const page = doc.getPage(0)
   const box = page.getCropBox()
   const rot = normalizeRotation(page.getRotation().angle)
+  // Sample the page as it stands, before any cover rectangle changes what is underneath.
+  const sampler = await samplePage(entry)
   for (const rect of rects) {
     const user = visualRectToUser(rect, box, rot)
+    const sampled = sampler?.background(user) ?? null
     page.drawRectangle({
       x: user.x,
       y: user.y,
       width: user.w,
       height: user.h,
-      color: COVER_COLOR
+      color: sampled ? rgb(sampled[0], sampled[1], sampled[2]) : COVER_FALLBACK
     })
   }
-  return { doc, glyphs: [], bytes: null }
+  return { doc, glyphs: [], bytes: null, sampler }
 }
 
 const horizontalScaling = (percent: number): PDFOperator =>
@@ -117,7 +144,7 @@ export async function rewritePageSegments(
   allSegments: PageSegment[] = [],
   options: RewriteOptions = {}
 ): Promise<Uint8Array> {
-  const { doc, glyphs, bytes } = await scrubbedPageDoc(
+  const { doc, glyphs, bytes, sampler } = await scrubbedPageDoc(
     entry,
     replacements.map((r) => r.segment.rect),
     options.coverOnly === true
@@ -136,6 +163,18 @@ export async function rewritePageSegments(
       picked: await picker.pick(segment, text),
       inkRect: visualRectToUser(segment.rect, box, rot)
     })
+  }
+
+  // Where the removed glyphs carry no colour, recover it from the rendered page rather than
+  // falling back to a hardcoded near-black. Only rasterize if some segment actually needs it.
+  const uncoloured = inputs.filter((input) => needsSampledColor(glyphs, input.inkRect))
+  if (uncoloured.length > 0) {
+    const inkSampler = sampler ?? (await samplePage(entry))
+    if (inkSampler) {
+      for (const input of uncoloured) {
+        input.sampledColor = inkSampler.ink(input.inkRect)
+      }
+    }
   }
   const lineSegmentCount = new Map<number, number>()
   for (const segment of allSegments) {

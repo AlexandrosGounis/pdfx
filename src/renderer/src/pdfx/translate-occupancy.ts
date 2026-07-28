@@ -21,7 +21,8 @@ export async function buildOccupancy(bytes: Uint8Array): Promise<PageOccupancy |
     if (!ctx) return null
     ctx.fillStyle = '#ffffff'
     ctx.fillRect(0, 0, canvas.width, canvas.height)
-    await page.render({ canvas, viewport }).promise
+    // See translate-sample.ts: display-intent rendering stalls in a backgrounded window.
+    await page.render({ canvas, viewport, intent: 'print' }).promise
     const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height)
     const pageHeight = viewport.height / RENDER_SCALE
 

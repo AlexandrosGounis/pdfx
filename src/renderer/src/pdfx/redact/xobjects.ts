@@ -1,17 +1,33 @@
-import { IDENTITY, multiply, overlapsAny, quadBounds } from './geometry'
+import { IDENTITY, intersectionArea, multiply, overlapsAny, quadBounds } from './geometry'
 import type { Box, Matrix } from './geometry'
 
 export interface XObjectInfo {
   kind: 'image' | 'form' | 'other'
   bbox?: [number, number, number, number]
   matrix?: Matrix
+  /** Whether a form XObject paints text of its own. Undefined when it could not be determined. */
+  drawsText?: boolean
 }
+
+/**
+ * True when the object itself is the kind that may be left in place. Redaction must remove
+ * everything under the rect, so it never qualifies. Translation only deletes glyph bytes and
+ * repaints text, so artwork must survive — it is precisely the page background this caller is
+ * trying to preserve. A form that draws its own text stays fatal: those glyphs live in a stream
+ * the scrubber never descends into, so keeping the form would leave the original text visible
+ * beneath the replacement.
+ */
+const mayRemain = (info: XObjectInfo): boolean =>
+  info.kind === 'image' || (info.kind === 'form' && info.drawsText === false)
 
 export function xobjectFailure(
   info: XObjectInfo | undefined,
   name: string,
   ctm: Matrix,
-  rects: Box[]
+  rects: Box[],
+  allowUnderlying = false,
+  /** Which rects have already had glyphs removed at this point in the paint order. */
+  paintedOver: boolean[] = []
 ): string | null {
   if (!info) return `unknown xobject /${name}`
   let device: Box
@@ -23,9 +39,32 @@ export function xobjectFailure(
   } else {
     return `xobject /${name} has no usable bbox`
   }
-  return overlapsAny(device, rects) ? `${info.kind} xobject overlaps redaction` : null
+  if (!overlapsAny(device, rects)) return null
+  if (allowUnderlying && mayRemain(info) && isUnderlying(device, rects, paintedOver)) return null
+  return `${info.kind} xobject overlaps redaction`
 }
 
-export function inlineImageFailure(ctm: Matrix, rects: Box[]): string | null {
-  return overlapsAny(quadBounds(ctm, 0, 0, 1, 1), rects) ? 'inline image overlaps redaction' : null
+/**
+ * Content streams are walked in paint order, so an object reached before any glyph was removed
+ * from the rects it covers is genuinely beneath the text. One reached afterwards is painted OVER
+ * it — a correction sticker, a scrim, a pasted-over figure — and must not be kept, or the
+ * repainted text would surface on top of something the author deliberately hid.
+ */
+function isUnderlying(device: Box, rects: Box[], paintedOver: boolean[]): boolean {
+  for (const [i, rect] of rects.entries()) {
+    if (intersectionArea(device, rect) > 1e-6 && paintedOver[i]) return false
+  }
+  return true
+}
+
+export function inlineImageFailure(
+  ctm: Matrix,
+  rects: Box[],
+  allowUnderlying = false,
+  paintedOver: boolean[] = []
+): string | null {
+  const device = quadBounds(ctm, 0, 0, 1, 1)
+  if (!overlapsAny(device, rects)) return null
+  if (allowUnderlying && isUnderlying(device, rects, paintedOver)) return null
+  return 'inline image overlaps redaction'
 }

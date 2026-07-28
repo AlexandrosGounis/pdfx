@@ -20,16 +20,19 @@ export class TextState {
   leading = 0
   rise = 0
   fillColor: FillColor | null = null
-  private saved: { ctm: Matrix; fillColor: FillColor | null }[] = []
+  /** Text render mode (Tr). 3 means invisible — the mark of an OCR layer over a scan. */
+  renderMode = 0
+  private saved: { ctm: Matrix; fillColor: FillColor | null; renderMode: number }[] = []
 
   save(): void {
-    this.saved.push({ ctm: this.ctm, fillColor: this.fillColor })
+    this.saved.push({ ctm: this.ctm, fillColor: this.fillColor, renderMode: this.renderMode })
   }
 
   restore(): void {
     const prev = this.saved.pop()
     this.ctm = prev?.ctm ?? IDENTITY
     this.fillColor = prev ? prev.fillColor : null
+    this.renderMode = prev ? prev.renderMode : 0
   }
 
   concat(m: Matrix): void {
