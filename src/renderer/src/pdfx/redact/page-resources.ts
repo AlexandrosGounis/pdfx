@@ -1,5 +1,5 @@
-import { PDFName, PDFRawStream, decodePDFRawStream } from 'pdf-lib'
-import type { PDFArray, PDFContext, PDFDict, PDFPage } from 'pdf-lib'
+import { PDFDict, PDFName, PDFRawStream, decodePDFRawStream } from 'pdf-lib'
+import type { PDFArray, PDFContext, PDFObject, PDFPage } from 'pdf-lib'
 import { intersectionArea } from './geometry'
 import type { Box, Matrix } from './geometry'
 import { asArray, asDict, asName, asNumber, resolve } from './lookup'
@@ -78,16 +78,22 @@ export function stripHiddenProps(context: PDFContext, resources: PDFDict | undef
 }
 
 const TEXT_OPS = new Set(['Tj', 'TJ', "'", '"'])
-// Operators that can reach text without naming it here: a colour set from a tiling pattern,
-// a soft mask installed through an ExtGState, or a nested form. Any of them means "unknown".
-const INDIRECT_OPS = new Set(['Do', 'scn', 'SCN', 'gs', 'sh'])
+// How deep to follow references between streams before giving up and reporting unknown.
+const MAX_STREAM_DEPTH = 4
 
 /**
- * Whether a form XObject paints text, directly or through a nested XObject. Undefined when the
- * stream cannot be read or tokenized — callers must treat that as "assume it does", since the
- * point of the question is deciding whether the form is safe to leave untouched.
+ * Whether a stream paints text, following the references that could reach text indirectly:
+ * a nested form, a tiling pattern used as a fill colour, or a group installed as an
+ * ExtGState soft mask. Undefined means "could not be determined" — callers must treat that
+ * as a yes, since the point of the question is whether the form is safe to leave untouched.
+ * Shadings (`sh`) and images paint no text and are skipped.
  */
-function formDrawsText(stream: PDFRawStream): boolean | undefined {
+function streamDrawsText(
+  context: PDFContext,
+  stream: PDFRawStream,
+  depth: number
+): boolean | undefined {
+  if (depth > MAX_STREAM_DEPTH) return undefined
   let decoded: Uint8Array
   try {
     decoded = decodePDFRawStream(stream).decode()
@@ -96,15 +102,70 @@ function formDrawsText(stream: PDFRawStream): boolean | undefined {
   }
   const tokens = tokenizeContent(decoded)
   if (!tokens) return undefined
-  for (const token of tokens) {
-    if (token.type !== 'op') continue
-    if (TEXT_OPS.has(token.value)) return true
-    // Resolving these would mean walking the whole resource graph, i.e. duplicating the
-    // scrubber. Report unknown rather than claim the form is proven text-free.
-    if (INDIRECT_OPS.has(token.value)) return undefined
+  const resources = asDict(context, stream.dict.get(name('Resources')))
+  const lookupIn = (category: string, key: string): PDFObject | undefined => {
+    const dict = resources ? asDict(context, resources.get(name(category))) : undefined
+    return dict ? resolve(context, dict.get(name(key))) : undefined
   }
-  return false
+  let unknown = false
+  let pending: string | null = null
+  for (const token of tokens) {
+    if (token.type === 'name') {
+      pending = token.value
+      continue
+    }
+    if (token.type !== 'op') continue
+    const named = pending
+    pending = null
+    if (TEXT_OPS.has(token.value)) return true
+    if (token.value === 'Do') {
+      const target = named ? lookupIn('XObject', named) : undefined
+      if (!(target instanceof PDFRawStream)) {
+        unknown = true
+        continue
+      }
+      // Images cannot contain text operators; only forms need following.
+      if (asName(context, target.dict.get(name('Subtype'))) !== 'Form') continue
+      const nested = streamDrawsText(context, target, depth + 1)
+      if (nested === true) return true
+      if (nested === undefined) unknown = true
+    } else if (token.value === 'scn' || token.value === 'SCN') {
+      // Only a name operand means a pattern; numeric operands are a plain colour.
+      if (!named) continue
+      const pattern = lookupIn('Pattern', named)
+      if (!(pattern instanceof PDFRawStream)) {
+        // PatternType 2 (shading) resolves to a dict, not a stream, and paints no text.
+        if (pattern === undefined) unknown = true
+        continue
+      }
+      const nested = streamDrawsText(context, pattern, depth + 1)
+      if (nested === true) return true
+      if (nested === undefined) unknown = true
+    } else if (token.value === 'gs') {
+      const state = named ? lookupIn('ExtGState', named) : undefined
+      if (!(state instanceof PDFDict)) {
+        if (named) unknown = true
+        continue
+      }
+      // An ExtGState only reaches text through a soft mask's group; alpha, blend mode and
+      // line settings paint nothing themselves.
+      const smask = asDict(context, state.get(name('SMask')))
+      if (!smask) continue
+      const group = resolve(context, smask.get(name('G')))
+      if (!(group instanceof PDFRawStream)) {
+        unknown = true
+        continue
+      }
+      const nested = streamDrawsText(context, group, depth + 1)
+      if (nested === true) return true
+      if (nested === undefined) unknown = true
+    }
+  }
+  return unknown ? undefined : false
 }
+
+const formDrawsText = (context: PDFContext, stream: PDFRawStream): boolean | undefined =>
+  streamDrawsText(context, stream, 0)
 
 export function parseXObjects(
   context: PDFContext,
@@ -130,7 +191,7 @@ export function parseXObjects(
               kind: 'form',
               bbox: [bbox[0], bbox[1], bbox[2], bbox[3]],
               matrix: matrix ? (matrix as Matrix) : undefined,
-              drawsText: formDrawsText(stream)
+              drawsText: formDrawsText(context, stream)
             }
           : { kind: 'other' }
       )
