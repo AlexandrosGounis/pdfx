@@ -10,6 +10,8 @@ export interface SegmentStyle {
   bold: boolean
   italic: boolean
   condensed: boolean
+  /** PostScript name of the source font (e.g. "ABCDEF+Frutiger-Cn"), '' when unknown. */
+  fontName: string
 }
 
 export interface PageFragment extends SegmentStyle {
@@ -33,18 +35,19 @@ export const WORD_SPACE_FACTOR = 0.13
 const MIN_FONT_SIZE = 4
 
 function resolveStyle(page: PDFPageProxy, fontName: string, cssFamily: string): SegmentStyle {
-  let name = ''
+  let psName = ''
   try {
-    name = (page.commonObjs.get(fontName) as { name?: string })?.name?.toLowerCase() ?? ''
+    psName = (page.commonObjs.get(fontName) as { name?: string })?.name ?? ''
   } catch {
-    name = ''
+    psName = ''
   }
+  const name = psName.toLowerCase()
   const family: FontFamily =
     cssFamily === 'serif' ? 'serif' : cssFamily === 'monospace' ? 'mono' : 'sans'
   const bold = /bold|demi|black|heavy|blk|-bd/.test(name)
   const italic = /italic|oblique/.test(name) || name.endsWith('it')
   const condensed = /cond|narrow|cn$|cn-|cnit$/.test(name)
-  return { family, bold, italic, condensed }
+  return { family, bold, italic, condensed, fontName: psName }
 }
 
 function toFragment(

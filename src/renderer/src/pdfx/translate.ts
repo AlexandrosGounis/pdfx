@@ -12,6 +12,7 @@ import type { FitContext, FitInput, FittedSegment } from './translate-fit'
 import { buildOccupancy } from './translate-occupancy'
 import { buildSampler } from './translate-sample'
 import type { PageSampler } from './translate-sample'
+import { extractPageFontFiles } from './source-fonts'
 
 // Used only when the page cannot be sampled at all; a sampled background is always preferred.
 const COVER_FALLBACK = rgb(1, 1, 1)
@@ -217,7 +218,10 @@ export async function rewritePageSegments(
   const page = doc.getPage(0)
   const box = page.getCropBox()
   const rot = normalizeRotation(page.getRotation().angle)
-  const picker = createFontPicker(doc)
+  // Re-embedding the document's own fonts keeps the typeface across a replacement; the
+  // substitution ladder stays as the fallback for missing programs or missing glyphs.
+  const sourceDoc = await PDFDocument.load(entry.source.bytes, { ignoreEncryption: true })
+  const picker = createFontPicker(doc, extractPageFontFiles(sourceDoc, entry.pageIndex))
 
   // The line-fill only applies when the surgical path ran (bytes is set): the cover fallback
   // never erased those neighbours, so redrawing them would double the text.

@@ -57,6 +57,7 @@ export function scanSegments(
       bold: false,
       italic: false,
       condensed: false,
+      fontName: '',
       index: segments.length,
       line: segments.length,
       block: 0,

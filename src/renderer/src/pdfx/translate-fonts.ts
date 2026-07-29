@@ -2,6 +2,8 @@ import { StandardFonts } from 'pdf-lib'
 import type { PDFDocument, PDFFont } from 'pdf-lib'
 import fontkit from '@pdf-lib/fontkit'
 import type { SegmentStyle } from '../ai/page-segments'
+import { normalizeFontName } from './source-fonts'
+import type { SourceFontProgram } from './source-fonts'
 
 const ASSET_BASE = import.meta.env.VITE_PDFX_WEB
   ? new URL('/pdf/', location.href).href
@@ -50,8 +52,14 @@ const loadFileBytes = (file: string): Promise<ArrayBuffer> => {
   return bytes
 }
 
+const charsets = new WeakMap<PDFFont, Set<number>>()
+
 export const fontCovers = (font: PDFFont, text: string): boolean => {
-  const charset = new Set(font.getCharacterSet())
+  let charset = charsets.get(font)
+  if (!charset) {
+    charset = new Set(font.getCharacterSet())
+    charsets.set(font, charset)
+  }
   for (const ch of text) {
     if (ch !== '\n' && !charset.has(ch.codePointAt(0) as number)) return false
   }
@@ -84,10 +92,87 @@ function standardCapHeightEm(font: PDFFont): number | null {
   return typeof capHeight === 'number' ? capHeight / 1000 : null
 }
 
-export function createFontPicker(doc: PDFDocument): FontPicker {
+interface ParsedProgram {
+  buffer: ArrayBuffer
+  covers(text: string): boolean
+  capHeightEm: number | null
+}
+
+function parseProgram(bytes: Uint8Array): ParsedProgram | null {
+  try {
+    const buffer = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength
+    ) as ArrayBuffer
+    const parsed = fontkit.create(new Uint8Array(buffer) as Buffer)
+    const glyph = parsed.layout('H').glyphs[0]
+    return {
+      buffer,
+      // hasGlyphForCodePoint asks the cmap for a real glyph id; characterSet would also count
+      // the holes of a format-4 segment range, and those render as .notdef tofu.
+      covers: (text) => {
+        for (const ch of text) {
+          if (ch === '\n') continue
+          if (!parsed.hasGlyphForCodePoint(ch.codePointAt(0) as number)) return false
+        }
+        return true
+      },
+      capHeightEm: glyph ? glyph.bbox.maxY / parsed.unitsPerEm : null
+    }
+  } catch {
+    return null
+  }
+}
+
+export function createFontPicker(
+  doc: PDFDocument,
+  sourceFonts: Map<string, SourceFontProgram[]> = new Map()
+): FontPicker {
+  const parsedPrograms = new Map<SourceFontProgram, ParsedProgram | null>()
+  const embedded = new Map<SourceFontProgram, PickedFont>()
   const standard = new Map<string, PickedFont>()
   const unicode = new Map<string, PickedFont>()
   let fontkitRegistered = false
+
+  const registerFontkit = (): void => {
+    if (!fontkitRegistered) {
+      doc.registerFontkit(fontkit)
+      fontkitRegistered = true
+    }
+  }
+
+  // The face the document itself uses, re-embedded from its own font program. A name can
+  // have several candidate programs (subsets of one face); the first whose glyphs actually
+  // cover the new text wins. Null when none does — coverage depends on the text, so it is
+  // checked per pick, but parsing and embedding are cached per program.
+  const originalFor = async (style: SegmentStyle, text: string): Promise<PickedFont | null> => {
+    if (!style.fontName) return null
+    const candidates = sourceFonts.get(normalizeFontName(style.fontName))
+    if (!candidates) return null
+    for (const candidate of candidates) {
+      let parsed = parsedPrograms.get(candidate)
+      if (parsed === undefined) {
+        const bytes = candidate.load()
+        parsed = bytes ? parseProgram(bytes) : null
+        parsedPrograms.set(candidate, parsed)
+      }
+      if (!parsed || !parsed.covers(text)) continue
+      let picked = embedded.get(candidate)
+      if (!picked) {
+        try {
+          registerFontkit()
+          const font = await doc.embedFont(parsed.buffer, { subset: true })
+          picked = { font, capHeightEm: parsed.capHeightEm }
+          embedded.set(candidate, picked)
+        } catch {
+          parsedPrograms.set(candidate, null)
+          continue
+        }
+      }
+      return picked
+    }
+    return null
+  }
 
   const standardFor = async (key: string): Promise<PickedFont> => {
     let picked = standard.get(key)
@@ -103,10 +188,7 @@ export function createFontPicker(doc: PDFDocument): FontPicker {
     const file = unicodeFile(style)
     let picked = unicode.get(file)
     if (!picked) {
-      if (!fontkitRegistered) {
-        doc.registerFontkit(fontkit)
-        fontkitRegistered = true
-      }
+      registerFontkit()
       const bytes = await loadFileBytes(file)
       const font = await doc.embedFont(bytes, { subset: true })
       picked = { font, capHeightEm: measuredCapHeightEm(bytes) }
@@ -117,6 +199,8 @@ export function createFontPicker(doc: PDFDocument): FontPicker {
 
   return {
     async pick(style, text) {
+      const own = await originalFor(style, text)
+      if (own) return own
       const base = await standardFor(styleKey(style))
       return fontCovers(base.font, text) && !style.condensed ? base : unicodeFor(style)
     }

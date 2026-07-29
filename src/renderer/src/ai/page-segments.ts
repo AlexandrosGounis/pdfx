@@ -8,6 +8,7 @@ import {
   LINE_MERGE_FACTOR
 } from './page-fragments'
 import type { PageFragment, SegmentStyle } from './page-fragments'
+import { normalizeFontName } from '../pdfx/source-fonts'
 
 export type { FontFamily, SegmentStyle } from './page-fragments'
 
@@ -32,6 +33,9 @@ const sameStyle = (a: PageFragment, b: PageFragment): boolean =>
   a.bold === b.bold &&
   a.italic === b.italic &&
   a.condensed === b.condensed &&
+  // Normalized: two subsets of one face ("ABCDEF+Frutiger" / "GHIJKL+Frutiger") are the same
+  // visual run and must not split a segment at the subset boundary.
+  normalizeFontName(a.fontName) === normalizeFontName(b.fontName) &&
   Math.abs(a.fontSize - b.fontSize) < 0.25
 
 function toSegment(
@@ -59,6 +63,7 @@ function toSegment(
     bold: parts[0].bold,
     italic: parts[0].italic,
     condensed: parts[0].condensed,
+    fontName: parts[0].fontName,
     index,
     line,
     block,
