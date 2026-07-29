@@ -151,6 +151,59 @@ interface Measured {
   override: { text: string; size: number } | null
 }
 
+interface LineFit {
+  members: Measured[]
+  /** Horizontal room from the line's start to where the page's own content resumes. */
+  available: number
+  /** Sum of the original inter-segment gaps, which chaining preserves. */
+  gaps: number
+}
+
+/**
+ * Groups the line's segments and measures the room the whole line has. Since a translated
+ * line is redrawn as a chain — each segment starting where the previous ends — what has to
+ * fit is the line's total width, not each segment inside its own original box. Measuring
+ * per segment punishes a short connector ("à" becoming "auf") as if the page were full.
+ */
+function lineFits(measured: Measured[], context: FitContext): Map<number, LineFit> {
+  const byLine = new Map<number, Measured[]>()
+  for (const m of measured) {
+    const list = byLine.get(m.input.segment.line) ?? []
+    list.push(m)
+    byLine.set(m.input.segment.line, list)
+  }
+  const fits = new Map<number, LineFit>()
+  for (const [line, list] of byLine) {
+    list.sort((a, b) => a.input.inkRect.x - b.input.inkRect.x)
+    let gaps = 0
+    for (let i = 1; i < list.length; i++) {
+      const prev = list[i - 1].input.inkRect
+      gaps += Math.max(0, list[i].input.inkRect.x - (prev.x + prev.w))
+    }
+    const first = list[0].input.inkRect
+    const last = list[list.length - 1].input.inkRect
+    const originalRight = last.x + last.w
+    let right = originalRight
+    if (context.freeSpanRight) {
+      const yLow = Math.min(...list.map((m) => m.input.inkRect.y))
+      const yHigh = Math.max(...list.map((m) => m.input.inkRect.y + m.input.inkRect.h))
+      right = Math.max(right, context.freeSpanRight(originalRight, yLow, yHigh))
+    }
+    if (context.contentRight !== undefined) {
+      right = Math.min(right, Math.max(context.contentRight, originalRight))
+    }
+    fits.set(line, { members: list, available: Math.max(0, right - first.x), gaps })
+  }
+  return fits
+}
+
+const lineWidthAt = (fit: LineFit, sizeOf: (m: Measured) => number): number =>
+  fit.gaps +
+  fit.members.reduce(
+    (sum, m) => sum + safeWidth(m.input.picked.font, m.override?.text ?? m.input.text, sizeOf(m)),
+    0
+  )
+
 export function fitSegments(
   inputs: FitInput[],
   glyphs: RemovedGlyphInfo[],
@@ -187,26 +240,46 @@ export function fitSegments(
 
   rewrapParagraphBlocks(measured, context)
 
+  const fits = lineFits(measured, context)
+
+  // How much each line must shrink for its whole chain to fit, then the worst of those per
+  // block: a paragraph keeps one type size throughout, and sizing it off a single overlong
+  // connector is what used to collapse the whole block to the legibility floor.
   const groupFactor = new Map<string, number>()
-  for (const m of measured) {
-    if (m.override) continue
-    const key = groupKey(m.input.segment)
-    groupFactor.set(key, Math.min(groupFactor.get(key) ?? 1, m.compression))
+  for (const [, fit] of fits) {
+    const natural = lineWidthAt(fit, (m) => m.override?.size ?? m.optical)
+    const lineFactor = fit.available > 0 && natural > 0 ? Math.min(1, fit.available / natural) : 1
+    for (const m of fit.members) {
+      if (m.override) continue
+      const key = groupKey(m.input.segment)
+      groupFactor.set(key, Math.min(groupFactor.get(key) ?? 1, lineFactor))
+    }
   }
   for (const [key, worst] of groupFactor) {
     groupFactor.set(key, Math.min(1, worst / MIN_CONDENSE))
   }
 
-  return measured.map(({ input, ink, optical, envelope, override }) => {
-    const factor = groupFactor.get(groupKey(input.segment)) ?? 1
-    const size = override
-      ? override.size
-      : Math.max(input.segment.fontSize * MIN_LEGIBLE_RATIO, optical * factor)
+  const sizeOf = (m: Measured): number =>
+    m.override
+      ? m.override.size
+      : Math.max(
+          m.input.segment.fontSize * MIN_LEGIBLE_RATIO,
+          m.optical * (groupFactor.get(groupKey(m.input.segment)) ?? 1)
+        )
+
+  // Any remaining overflow is taken up by condensing, applied uniformly across the line so
+  // the letterfit stays even rather than tightening only where a metric happens to sit.
+  const lineScale = new Map<number, number>()
+  for (const [line, fit] of fits) {
+    const width = lineWidthAt(fit, sizeOf)
+    lineScale.set(line, fit.available > 0 && width > 0 ? Math.min(1, fit.available / width) : 1)
+  }
+
+  return measured.map((m) => {
+    const { input, ink, override } = m
+    const size = sizeOf(m)
     const text = override ? override.text : input.text
-    const scale =
-      envelope !== null && text.length > 0
-        ? Math.min(1, envelope / safeWidth(input.picked.font, text, size))
-        : 1
+    const scale = text.length > 0 ? (lineScale.get(input.segment.line) ?? 1) : 1
     return {
       segment: input.segment,
       text,
