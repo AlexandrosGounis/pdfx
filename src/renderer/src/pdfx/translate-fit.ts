@@ -27,6 +27,8 @@ export interface FittedSegment {
   size: number
   scale: number
   color: FillColor
+  /** Normalized visual x to draw at instead of the segment's original baselineX. */
+  visualX?: number
 }
 
 export function safeWidth(font: PDFFont, text: string, size: number): number {

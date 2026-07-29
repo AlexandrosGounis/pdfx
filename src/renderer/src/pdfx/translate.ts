@@ -7,7 +7,7 @@ import { buildRedactedSourcePage } from './redact'
 import type { RemovedGlyphInfo } from './redact/scrub'
 import { normalizeRotation, visualPointToUser, visualRectToUser } from './redact/geometry'
 import { createFontPicker } from './translate-fonts'
-import { fitSegments, needsSampledColor } from './translate-fit'
+import { fitSegments, needsSampledColor, safeWidth } from './translate-fit'
 import type { FitContext, FitInput, FittedSegment } from './translate-fit'
 import { buildOccupancy } from './translate-occupancy'
 import { buildSampler } from './translate-sample'
@@ -48,11 +48,17 @@ const samplePage = (entry: PageEntry): Promise<PageSampler | null> =>
 async function scrubbedPageDoc(
   entry: PageEntry,
   rects: MarkRect[],
+  lineFillRects: MarkRect[],
   coverOnly: boolean
 ): Promise<ScrubbedPage> {
   if (!coverOnly) {
     const glyphs: RemovedGlyphInfo[] = []
-    const marks: Mark[] = [{ id: crypto.randomUUID(), kind: 'redact', color: 'black', rects }]
+    // The line-fill rects (unchanged neighbours redrawn so their line can reflow) are only
+    // removed on the surgical path; the cover fallback must not paint boxes over text the
+    // user never asked to touch.
+    const marks: Mark[] = [
+      { id: crypto.randomUUID(), kind: 'redact', color: 'black', rects: [...rects, ...lineFillRects] }
+    ]
     const scrubbed = await buildRedactedSourcePage(entry, marks, undefined, {
       // Repaint, not redaction: the text is replaced, so artwork under the rects must survive.
       mode: 'repaint',
@@ -98,7 +104,12 @@ const horizontalScaling = (percent: number): PDFOperator =>
 function drawFitted(page: PDFPage, fitted: FittedSegment): void {
   const box = page.getCropBox()
   const rot = normalizeRotation(page.getRotation().angle)
-  const position = visualPointToUser(fitted.segment.baselineX, fitted.segment.baselineY, box, rot)
+  const position = visualPointToUser(
+    fitted.visualX ?? fitted.segment.baselineX,
+    fitted.segment.baselineY,
+    box,
+    rot
+  )
   if (fitted.scale !== 1) page.pushOperators(horizontalScaling(fitted.scale * 100))
   page.drawText(fitted.text, {
     x: position.x,
@@ -138,24 +149,83 @@ export interface RewriteOptions {
   coverOnly?: boolean
 }
 
+/**
+ * Unchanged segments that share a line with a replacement. Translated text rarely has the
+ * original's width, so anything anchored further along the line (a styled metric, a bold
+ * span) would keep its old x and leave a hole or collide. Redrawing the whole line lets the
+ * segments chain along the new widths instead.
+ */
+function lineFillReplacements(
+  replacements: SegmentReplacement[],
+  allSegments: PageSegment[]
+): SegmentReplacement[] {
+  const lines = new Set(replacements.map((r) => r.segment.line))
+  const replaced = new Set(replacements.map((r) => r.segment.index))
+  return allSegments
+    .filter((s) => lines.has(s.line) && !replaced.has(s.index) && s.text.trim().length > 0)
+    .map((segment) => ({ segment, text: segment.text }))
+}
+
+/**
+ * Re-anchor each multi-segment line: the first segment keeps its position, every following
+ * one starts where the previous fitted text ends plus the line's original inter-segment gap.
+ */
+function chainLinePositions(fitted: FittedSegment[], page: PDFPage): void {
+  const box = page.getCropBox()
+  const rot = normalizeRotation(page.getRotation().angle)
+  const vw = rot === 90 || rot === 270 ? box.height : box.width
+  const byLine = new Map<number, FittedSegment[]>()
+  for (const f of fitted) {
+    const list = byLine.get(f.segment.line) ?? []
+    list.push(f)
+    byLine.set(f.segment.line, list)
+  }
+  for (const list of byLine.values()) {
+    if (list.length < 2) continue
+    list.sort((a, b) => a.segment.baselineX - b.segment.baselineX)
+    let prevNewEnd: number | null = null
+    let prevOrigEnd: number | null = null
+    for (const f of list) {
+      const origStart = f.segment.baselineX
+      const drawnWidth = (safeWidth(f.font, f.text, f.size) * f.scale) / vw
+      if (prevNewEnd !== null && prevOrigEnd !== null) {
+        const gap = Math.max(0, origStart - prevOrigEnd)
+        f.visualX = prevNewEnd + gap
+        prevNewEnd = f.visualX + drawnWidth
+      } else {
+        prevNewEnd = origStart + drawnWidth
+      }
+      prevOrigEnd = origStart + f.segment.widthPts / vw
+    }
+  }
+}
+
 export async function rewritePageSegments(
   entry: PageEntry,
   replacements: SegmentReplacement[],
   allSegments: PageSegment[] = [],
   options: RewriteOptions = {}
 ): Promise<Uint8Array> {
+  const coverOnly = options.coverOnly === true
+  const lineFill = coverOnly ? [] : lineFillReplacements(replacements, allSegments)
   const { doc, glyphs, bytes, sampler } = await scrubbedPageDoc(
     entry,
     replacements.map((r) => r.segment.rect),
-    options.coverOnly === true
+    lineFill.map((r) => r.segment.rect),
+    coverOnly
   )
   const page = doc.getPage(0)
   const box = page.getCropBox()
   const rot = normalizeRotation(page.getRotation().angle)
   const picker = createFontPicker(doc)
 
+  // The line-fill only applies when the surgical path ran (bytes is set): the cover fallback
+  // never erased those neighbours, so redrawing them would double the text.
+  const surgical = bytes !== null
+  const toDraw = surgical ? [...replacements, ...lineFill] : replacements
+
   const inputs: FitInput[] = []
-  for (const { segment, text } of replacements) {
+  for (const { segment, text } of toDraw) {
     if (text.trim().length === 0) continue
     inputs.push({
       segment,
@@ -191,8 +261,10 @@ export async function rewritePageSegments(
         }
       : {})
   }
-  for (const fitted of fitSegments(inputs, glyphs, context)) {
-    drawFitted(page, fitted)
+  const fitted = fitSegments(inputs, glyphs, context)
+  if (surgical) chainLinePositions(fitted, page)
+  for (const f of fitted) {
+    drawFitted(page, f)
   }
   return doc.save()
 }
