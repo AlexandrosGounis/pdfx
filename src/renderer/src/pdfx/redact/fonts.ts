@@ -1,5 +1,7 @@
 import { PDFDict, PDFName } from 'pdf-lib'
 import type { PDFContext } from 'pdf-lib'
+import { Encodings, Font } from '@pdf-lib/standard-fonts'
+import type { IFontNames } from '@pdf-lib/standard-fonts'
 import { asArray, asDict, asNumber, asName } from './lookup'
 
 export interface FontWidths {
@@ -11,9 +13,73 @@ export interface FontWidths {
 
 const name = PDFName.of.bind(PDFName)
 
+const STANDARD_14 = new Set<string>([
+  'Courier',
+  'Courier-Bold',
+  'Courier-Oblique',
+  'Courier-BoldOblique',
+  'Helvetica',
+  'Helvetica-Bold',
+  'Helvetica-Oblique',
+  'Helvetica-BoldOblique',
+  'Times-Roman',
+  'Times-Bold',
+  'Times-Italic',
+  'Times-BoldItalic',
+  'Symbol',
+  'ZapfDingbats'
+])
+
+const standardWidths = new Map<string, FontWidths | null>()
+
+/**
+ * The standard 14 may omit /Widths — their metrics are defined by the spec, and pdf-lib's
+ * own output relies on that. Without this, a page pdfx has already rewritten once becomes
+ * unscannable ("unsupported font /Helvetica") and every later edit degrades to the cover
+ * fallback. Widths come from the AFM data pdf-lib ships; codes resolve through the font's
+ * declared encoding (WinAnsi for the text faces, the symbolic encodings for the other two).
+ */
+function standardFont(context: PDFContext, dict: PDFDict, base: string): FontWidths | null {
+  const encodingName = asName(context, dict.get(name('Encoding')))
+  const symbolic = base === 'Symbol' || base === 'ZapfDingbats'
+  if (!symbolic && encodingName !== 'WinAnsiEncoding') return null
+  let cached = standardWidths.get(base)
+  if (cached === undefined) {
+    try {
+      const font = Font.load(base as IFontNames)
+      const encoding = symbolic
+        ? Encodings[base as 'Symbol' | 'ZapfDingbats']
+        : Encodings.WinAnsi
+      const codeToName = new Map<number, string>()
+      for (const cp of encoding.supportedCodePoints) {
+        const encoded = encoding.encodeUnicodeCodePoint(cp)
+        codeToName.set(encoded.code, encoded.name)
+      }
+      const widths = new Map<number, number>()
+      for (const [code, glyphName] of codeToName) {
+        const width = font.getWidthOfGlyph(glyphName)
+        if (typeof width === 'number') widths.set(code, width)
+      }
+      cached = {
+        bytesPerCode: 1,
+        spaceCode: 32,
+        capHeight: typeof font.CapHeight === 'number' ? font.CapHeight : null,
+        widthOf: (code) => widths.get(code) ?? 500
+      }
+    } catch {
+      cached = null
+    }
+    standardWidths.set(base, cached)
+  }
+  return cached
+}
+
 function parseSimpleFont(context: PDFContext, dict: PDFDict): FontWidths | null {
   const widthsArr = asArray(context, dict.get(name('Widths')))
-  if (!widthsArr) return null
+  if (!widthsArr) {
+    const base = asName(context, dict.get(name('BaseFont')))
+    return base && STANDARD_14.has(base) ? standardFont(context, dict, base) : null
+  }
   const firstChar = asNumber(context, dict.get(name('FirstChar'))) ?? 0
   const widths: number[] = []
   for (let i = 0; i < widthsArr.size(); i++) {

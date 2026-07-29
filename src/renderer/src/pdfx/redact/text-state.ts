@@ -22,6 +22,9 @@ export class TextState {
   fillColor: FillColor | null = null
   /** Text render mode (Tr). 3 means invisible — the mark of an OCR layer over a scan. */
   renderMode = 0
+  /** True after text whose width could not be measured advanced the cursor by an estimate.
+   *  Cleared by any absolute positioning (BT, Td, TD, Tm, T*), which restores an exact tm. */
+  cursorUnreliable = false
   private saved: { ctm: Matrix; fillColor: FillColor | null; renderMode: number }[] = []
 
   save(): void {
@@ -42,6 +45,7 @@ export class TextState {
   beginText(): void {
     this.tm = IDENTITY
     this.tlm = IDENTITY
+    this.cursorUnreliable = false
   }
 
   setFont(font: FontWidths | null | undefined, name: string, size: number): void {
@@ -53,11 +57,13 @@ export class TextState {
   moveText(tx: number, ty: number): void {
     this.tlm = multiply(translation(tx, ty), this.tlm)
     this.tm = this.tlm
+    this.cursorUnreliable = false
   }
 
   setTextMatrix(m: Matrix): void {
     this.tlm = m
     this.tm = m
+    this.cursorUnreliable = false
   }
 
   nextLine(): void {

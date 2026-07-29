@@ -1,9 +1,12 @@
-import { coveredFraction } from './geometry'
+import { coveredFraction, overlapsAny } from './geometry'
 import type { Box } from './geometry'
 import type { Segment } from './emit'
 import type { TextState } from './text-state'
 
 const GLYPH_OVERLAP = 0.3
+// Upper bound on a glyph's advance, in em, when the font's widths are unknown. Real Latin
+// glyphs average ~0.5 em; anything under this stays safely inside the estimated box.
+const MAX_GLYPH_EM = 1.2
 
 export interface ShowTextOutcome {
   changed: boolean
@@ -18,7 +21,25 @@ export function scrubShownText(
   onGlyphRemoved: (box: Box) => void
 ): ShowTextOutcome {
   const font = state.font
-  if (!font) return { changed: false, unsupported: `unsupported font /${state.fontName}` }
+  if (!font) {
+    // A font without usable widths only matters if its text could sit under an edit rect.
+    // The origin is exact and the width is bounded above, so an overlap test on the
+    // overestimated box is safe: no overlap means this run cannot be the edited text, and
+    // it passes through untouched instead of failing the whole page.
+    const estimate = bytes.length * state.size * MAX_GLYPH_EM * state.hscale
+    const box = state.glyphBox(estimate)
+    if (overlapsAny(box, rects)) {
+      return { changed: false, unsupported: `unsupported font /${state.fontName}` }
+    }
+    state.advance(estimate)
+    state.cursorUnreliable = true
+    return { changed: false, unsupported: null }
+  }
+  // After an estimated advance the cursor is only trustworthy again once something
+  // repositions it absolutely; measuring from a guessed origin could miss an overlap.
+  if (state.cursorUnreliable) {
+    return { changed: false, unsupported: 'cursor unreliable after unmeasurable text' }
+  }
   let changed = false
   let run: number[] = []
   const step = font.bytesPerCode
