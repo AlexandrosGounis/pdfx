@@ -2,8 +2,9 @@ import type { PDFFont } from 'pdf-lib'
 
 export interface WrapMember {
   envelope: number
-  optical: number
+  baseSize: number
   font: PDFFont
+  widthSafety: number
   text: string
 }
 
@@ -12,7 +13,7 @@ export interface WrappedMember {
   size: number
 }
 
-const SIZE_STEP = 0.94
+export const SIZE_SEARCH_STEPS = 32
 
 function measure(font: PDFFont, text: string, size: number, fallback: number): number {
   try {
@@ -31,22 +32,14 @@ function distribute(
   const lines: string[] = []
   let index = 0
   for (const [i, member] of members.entries()) {
-    const size = member.optical * factor
+    const size = member.baseSize * factor
     let line = ''
     while (index < words.length) {
       const candidate = line.length === 0 ? words[index] : `${line} ${words[index]}`
-      if (
-        measure(member.font, candidate, size, fallback) > member.envelope &&
-        line.length > 0 &&
-        i < members.length - 1
-      ) {
-        break
-      }
-      if (
-        measure(member.font, candidate, size, fallback) > member.envelope &&
-        line.length > 0 &&
-        i === members.length - 1
-      ) {
+      const overflows =
+        measure(member.font, candidate, size, fallback) * member.widthSafety > member.envelope
+      if (overflows) {
+        if (i < members.length - 1) break
         return null
       }
       line = candidate
@@ -67,16 +60,36 @@ export function rewrapMembers(
     .join(' ')
     .split(/\s+/)
     .filter((w) => w.length > 0)
-  for (let factor = 1; factor >= minFactor; factor *= SIZE_STEP) {
-    const lines = distribute(members, words, factor, fallback)
-    if (lines) {
-      return members.map((m, i) => ({ text: lines[i], size: m.optical * factor }))
-    }
+  const fullSize = distribute(members, words, 1, fallback)
+  if (fullSize) {
+    return members.map((m, i) => ({ text: fullSize[i], size: m.baseSize }))
   }
+
+  const floor = distribute(members, words, minFactor, fallback)
+  if (floor) {
+    let feasibleFactor = minFactor
+    let infeasibleFactor = 1
+    let lines = floor
+    for (let i = 0; i < SIZE_SEARCH_STEPS; i++) {
+      const candidateFactor = (feasibleFactor + infeasibleFactor) / 2
+      const candidate = distribute(members, words, candidateFactor, fallback)
+      if (candidate) {
+        feasibleFactor = candidateFactor
+        lines = candidate
+      } else {
+        infeasibleFactor = candidateFactor
+      }
+    }
+    return members.map((m, i) => ({
+      text: lines[i],
+      size: m.baseSize * feasibleFactor
+    }))
+  }
+
   const forced: string[] = members.map(() => '')
   const perLine = Math.ceil(words.length / members.length)
   for (const [i] of members.entries()) {
     forced[i] = words.slice(i * perLine, (i + 1) * perLine).join(' ')
   }
-  return members.map((m, i) => ({ text: forced[i], size: m.optical * minFactor }))
+  return members.map((m, i) => ({ text: forced[i], size: m.baseSize * minFactor }))
 }

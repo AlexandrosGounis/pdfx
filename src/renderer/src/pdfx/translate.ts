@@ -7,7 +7,13 @@ import { buildRedactedSourcePage } from './redact'
 import type { RemovedGlyphInfo } from './redact/scrub'
 import { normalizeRotation, visualPointToUser, visualRectToUser } from './redact/geometry'
 import { createFontPicker } from './translate-fonts'
-import { fitSegments, needsSampledColor, safeWidth } from './translate-fit'
+import {
+  CHAIN_GAP_MAX_EM,
+  breaksPositionChain,
+  fitSegments,
+  needsSampledColor,
+  safeWidth
+} from './translate-fit'
 import type { FitContext, FitInput, FittedSegment } from './translate-fit'
 import { buildOccupancy } from './translate-occupancy'
 import { buildSampler } from './translate-sample'
@@ -58,7 +64,12 @@ async function scrubbedPageDoc(
     // removed on the surgical path; the cover fallback must not paint boxes over text the
     // user never asked to touch.
     const marks: Mark[] = [
-      { id: crypto.randomUUID(), kind: 'redact', color: 'black', rects: [...rects, ...lineFillRects] }
+      {
+        id: crypto.randomUUID(),
+        kind: 'redact',
+        color: 'black',
+        rects: [...rects, ...lineFillRects]
+      }
     ]
     const scrubbed = await buildRedactedSourcePage(entry, marks, undefined, {
       // Repaint, not redaction: the text is replaced, so artwork under the rects must survive.
@@ -167,11 +178,6 @@ function lineFillReplacements(
     .map((segment) => ({ segment, text: segment.text }))
 }
 
-// A gap wider than this many ems is a tab stop or a column boundary (a right-aligned date
-// on the same baseline as a heading), not word spacing. Chaining across it would drag the
-// anchored content along with the translated text.
-const CHAIN_GAP_MAX_EM = 2.5
-
 /**
  * Re-anchor each multi-segment line: the first segment keeps its position, every following
  * one starts where the previous fitted text ends plus the line's original inter-segment gap.
@@ -194,9 +200,9 @@ function chainLinePositions(fitted: FittedSegment[], page: PDFPage): void {
     let prevOrigEnd: number | null = null
     for (const f of list) {
       const origStart = f.segment.baselineX
-      const drawnWidth = (safeWidth(f.font, f.text, f.size) * f.scale) / vw
+      const drawnWidth = (safeWidth(f.font, f.text, f.size) * f.widthSafety * f.scale) / vw
       const gap = prevOrigEnd !== null ? Math.max(0, origStart - prevOrigEnd) : 0
-      const tabStop = gap * vw > CHAIN_GAP_MAX_EM * f.segment.fontSize
+      const tabStop = breaksPositionChain(gap * vw, f.segment.fontSize)
       if (prevNewEnd !== null && prevOrigEnd !== null && !tabStop) {
         f.visualX = prevNewEnd + gap
         prevNewEnd = f.visualX + drawnWidth
@@ -206,6 +212,78 @@ function chainLinePositions(fitted: FittedSegment[], page: PDFPage): void {
       prevOrigEnd = origStart + f.segment.widthPts / vw
     }
   }
+}
+
+interface OriginalPositionChain {
+  start: number
+  right: number
+  fontSize: number
+  members: PageSegment[]
+}
+
+/**
+ * Finds the original right edge of each paragraph lane without letting a left column borrow
+ * width from a right column in the same extraction block. Chains from different lines share
+ * a lane only when their starting positions are within the same 2.5 em tolerance used for
+ * inline tab stops.
+ */
+function segmentFlowRights(segments: PageSegment[], visualWidth: number): Map<number, number> {
+  const byBlockLine = new Map<string, PageSegment[]>()
+  for (const segment of segments) {
+    const key = `${segment.block}:${segment.line}`
+    const list = byBlockLine.get(key) ?? []
+    list.push(segment)
+    byBlockLine.set(key, list)
+  }
+
+  const byBlock = new Map<number, OriginalPositionChain[]>()
+  for (const list of byBlockLine.values()) {
+    list.sort((a, b) => a.baselineX - b.baselineX)
+    let members: PageSegment[] = []
+    const flush = (): void => {
+      if (members.length === 0) return
+      const block = members[0].block
+      const chains = byBlock.get(block) ?? []
+      chains.push({
+        start: members[0].baselineX * visualWidth,
+        right: Math.max(
+          ...members.map((segment) => segment.baselineX * visualWidth + segment.widthPts)
+        ),
+        fontSize: members[0].fontSize,
+        members
+      })
+      byBlock.set(block, chains)
+      members = []
+    }
+    for (const segment of list) {
+      const previous = members[members.length - 1]
+      if (previous) {
+        const previousRight = previous.baselineX * visualWidth + previous.widthPts
+        const gap = Math.max(0, segment.baselineX * visualWidth - previousRight)
+        if (breaksPositionChain(gap, segment.fontSize)) flush()
+      }
+      members.push(segment)
+    }
+    flush()
+  }
+
+  const rights = new Map<number, number>()
+  for (const chains of byBlock.values()) {
+    for (const chain of chains) {
+      const lane = chains.filter(
+        (candidate) =>
+          Math.abs(candidate.start - chain.start) <=
+          CHAIN_GAP_MAX_EM * Math.max(candidate.fontSize, chain.fontSize)
+      )
+      // A single line cannot distinguish a tab stop from a column gutter. Preserve the
+      // established inline-chain behaviour there; repeated starts provide the evidence for
+      // a real multi-line lane boundary.
+      if (lane.length < 2) continue
+      const laneRight = Math.max(...lane.map((candidate) => candidate.right))
+      for (const segment of chain.members) rights.set(segment.index, laneRight)
+    }
+  }
+  return rights
 }
 
 export async function rewritePageSegments(
@@ -225,6 +303,7 @@ export async function rewritePageSegments(
   const page = doc.getPage(0)
   const box = page.getCropBox()
   const rot = normalizeRotation(page.getRotation().angle)
+  const visualWidth = rot === 90 || rot === 270 ? box.height : box.width
   // Re-embedding the document's own fonts keeps the typeface across a replacement; the
   // substitution ladder stays as the fallback for missing programs or missing glyphs.
   const sourceDoc = await PDFDocument.load(entry.source.bytes, { ignoreEncryption: true })
@@ -233,16 +312,24 @@ export async function rewritePageSegments(
   // The line-fill only applies when the surgical path ran (bytes is set): the cover fallback
   // never erased those neighbours, so redrawing them would double the text.
   const surgical = bytes !== null
-  const toDraw = surgical ? [...replacements, ...lineFill] : replacements
+  const requested = replacements.map((replacement) => ({
+    ...replacement,
+    fixed: replacement.text === replacement.segment.text
+  }))
+  const toDraw = surgical
+    ? [...requested, ...lineFill.map((replacement) => ({ ...replacement, fixed: true }))]
+    : requested
 
   const inputs: FitInput[] = []
-  for (const { segment, text } of toDraw) {
+  for (const { segment, text, fixed } of toDraw) {
     if (text.trim().length === 0) continue
     inputs.push({
       segment,
       text,
       picked: await picker.pick(segment, text),
-      inkRect: visualRectToUser(segment.rect, box, rot)
+      inkRect: visualRectToUser(segment.rect, box, rot),
+      flowX: segment.baselineX * visualWidth,
+      fixed
     })
   }
 
@@ -257,18 +344,18 @@ export async function rewritePageSegments(
       }
     }
   }
-  const lineSegmentCount = new Map<number, number>()
-  for (const segment of allSegments) {
-    lineSegmentCount.set(segment.line, (lineSegmentCount.get(segment.line) ?? 0) + 1)
-  }
   const occupancy = bytes && rot === 0 ? await buildOccupancy(bytes) : null
   const context: FitContext = {
-    lineSegmentCount,
+    segmentFlowRight: segmentFlowRights(allSegments, visualWidth),
     ...(occupancy
       ? {
           freeSpanRight: occupancy.freeSpanRight,
           nextReplacedStart: nextReplacedStarts(inputs, page),
-          contentRight: Math.max(occupancy.contentRight, ...glyphs.map((g) => g.box.x + g.box.w))
+          contentRight: Math.max(occupancy.contentRight, ...glyphs.map((g) => g.box.x + g.box.w)),
+          flowSpanRight: (fromX: number, yLow: number, yHigh: number) =>
+            occupancy.freeSpanRight(fromX + box.x, yLow, yHigh) - box.x,
+          flowContentRight:
+            Math.max(occupancy.contentRight, ...glyphs.map((g) => g.box.x + g.box.w)) - box.x
         }
       : {})
   }

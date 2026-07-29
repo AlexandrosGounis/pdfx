@@ -24,6 +24,11 @@ const STANDARD: Record<string, StandardFonts> = {
   'mono-bold-italic': StandardFonts.CourierBoldOblique
 }
 
+// Standard 14 faces are not embedded: readers substitute a metrically compatible local
+// face, and real PDF.js output can be just under 1% wider than pdf-lib's AFM measurement.
+// Reserve that variance during wrapping instead of discovering it as right-edge overflow.
+const STANDARD_WIDTH_SAFETY = 1.01
+
 function unicodeFile(style: SegmentStyle): string {
   if (style.family === 'mono') return 'DejaVuSansMono.ttf'
   if (style.family === 'serif') return style.bold ? 'DejaVuSerif-Bold.ttf' : 'DejaVuSerif.ttf'
@@ -69,6 +74,7 @@ export const fontCovers = (font: PDFFont, text: string): boolean => {
 export interface PickedFont {
   font: PDFFont
   capHeightEm: number | null
+  widthSafety: number
 }
 
 export interface FontPicker {
@@ -162,7 +168,7 @@ export function createFontPicker(
         try {
           registerFontkit()
           const font = await doc.embedFont(parsed.buffer, { subset: true })
-          picked = { font, capHeightEm: parsed.capHeightEm }
+          picked = { font, capHeightEm: parsed.capHeightEm, widthSafety: 1 }
           embedded.set(candidate, picked)
         } catch {
           parsedPrograms.set(candidate, null)
@@ -178,7 +184,11 @@ export function createFontPicker(
     let picked = standard.get(key)
     if (!picked) {
       const font = await doc.embedFont(STANDARD[key] ?? StandardFonts.Helvetica)
-      picked = { font, capHeightEm: standardCapHeightEm(font) }
+      picked = {
+        font,
+        capHeightEm: standardCapHeightEm(font),
+        widthSafety: STANDARD_WIDTH_SAFETY
+      }
       standard.set(key, picked)
     }
     return picked
@@ -191,7 +201,7 @@ export function createFontPicker(
       registerFontkit()
       const bytes = await loadFileBytes(file)
       const font = await doc.embedFont(bytes, { subset: true })
-      picked = { font, capHeightEm: measuredCapHeightEm(bytes) }
+      picked = { font, capHeightEm: measuredCapHeightEm(bytes), widthSafety: 1 }
       unicode.set(file, picked)
     }
     return picked
