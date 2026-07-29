@@ -18,10 +18,14 @@ export function scrubShownText(
   rects: Box[],
   bytes: Uint8Array,
   segments: Segment[],
-  onGlyphRemoved: (box: Box) => void
+  onGlyphRemoved: (box: Box) => void,
+  estimateUnmeasured = false
 ): ShowTextOutcome {
   const font = state.font
   if (!font) {
+    if (!estimateUnmeasured) {
+      return { changed: false, unsupported: `unsupported font /${state.fontName}` }
+    }
     // A font without usable widths only matters if its text could sit under an edit rect.
     // The origin is exact and the width is bounded above, so an overlap test on the
     // overestimated box is safe: no overlap means this run cannot be the edited text, and

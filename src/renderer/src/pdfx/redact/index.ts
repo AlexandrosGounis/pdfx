@@ -88,7 +88,8 @@ async function attempt(
     hiddenProps: collectHiddenProps(context, resources),
     rects,
     onRemovedGlyph: options.onRemovedGlyph,
-    allowUnderlyingXObjects: options.mode === 'repaint'
+    allowUnderlyingXObjects: options.mode === 'repaint',
+    estimateUnmeasuredText: options.mode === 'repaint'
   })
   if (!result.ok) return fail(result.reason)
   if (result.removed === 0) return fail('no glyphs found under redaction')

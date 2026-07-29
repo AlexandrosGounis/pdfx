@@ -167,9 +167,15 @@ function lineFillReplacements(
     .map((segment) => ({ segment, text: segment.text }))
 }
 
+// A gap wider than this many ems is a tab stop or a column boundary (a right-aligned date
+// on the same baseline as a heading), not word spacing. Chaining across it would drag the
+// anchored content along with the translated text.
+const CHAIN_GAP_MAX_EM = 2.5
+
 /**
  * Re-anchor each multi-segment line: the first segment keeps its position, every following
  * one starts where the previous fitted text ends plus the line's original inter-segment gap.
+ * Tab-stop-sized gaps break the chain — what follows them keeps its absolute position.
  */
 function chainLinePositions(fitted: FittedSegment[], page: PDFPage): void {
   const box = page.getCropBox()
@@ -189,8 +195,9 @@ function chainLinePositions(fitted: FittedSegment[], page: PDFPage): void {
     for (const f of list) {
       const origStart = f.segment.baselineX
       const drawnWidth = (safeWidth(f.font, f.text, f.size) * f.scale) / vw
-      if (prevNewEnd !== null && prevOrigEnd !== null) {
-        const gap = Math.max(0, origStart - prevOrigEnd)
+      const gap = prevOrigEnd !== null ? Math.max(0, origStart - prevOrigEnd) : 0
+      const tabStop = gap * vw > CHAIN_GAP_MAX_EM * f.segment.fontSize
+      if (prevNewEnd !== null && prevOrigEnd !== null && !tabStop) {
         f.visualX = prevNewEnd + gap
         prevNewEnd = f.visualX + drawnWidth
       } else {

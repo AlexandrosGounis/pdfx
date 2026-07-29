@@ -32,6 +32,11 @@ export interface ScrubOptions {
   /** Keep artwork that merely sits under the rects. Safe only for callers that repaint the
    *  text themselves rather than redacting what is underneath — see xobjectFailure. */
   allowUnderlyingXObjects?: boolean
+  /** Let text in an unmeasurable font pass through when its estimated box misses the rects.
+   *  Repaint only: the estimate's width bound is a heuristic, and redaction must never bet
+   *  the permanence of a removal on a heuristic — an exotic font (Type3 with wide glyph
+   *  procedures) could exceed it and leave extractable text under the drawn box. */
+  estimateUnmeasuredText?: boolean
 }
 
 export type ScrubResult =
@@ -68,7 +73,14 @@ export function scrubContent(data: Uint8Array, opts: ScrubOptions): ScrubResult 
     })
   }
   const show = (bytes: Uint8Array, segments: Segment[]): ShowTextOutcome =>
-    scrubShownText(state, opts.rects, bytes, segments, onGlyphRemoved)
+    scrubShownText(
+      state,
+      opts.rects,
+      bytes,
+      segments,
+      onGlyphRemoved,
+      opts.estimateUnmeasuredText === true
+    )
 
   for (const token of tokens) {
     if (token.type === 'arr-open' || token.type === 'dict-open') {
