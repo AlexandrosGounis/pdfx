@@ -83,6 +83,10 @@ function isAbortError(error: unknown, signal: AbortSignal): boolean {
   )
 }
 
+function modificationIssues(page: TranslationPageRecord): TranslationIssue[] {
+  return page.issues.filter(({ code }) => code === 'modified-after-check').map(cloneIssue)
+}
+
 function canonicalResponseBytes(
   response: Pick<TranslatedPageResponse, 'replacements'>
 ): Uint8Array {
@@ -197,7 +201,7 @@ async function failPage(
   manifest.pages[pageIndex] = {
     ...manifest.pages[pageIndex],
     state: 'failed',
-    issues: [cloneIssue(issue)]
+    issues: [...modificationIssues(manifest.pages[pageIndex]), cloneIssue(issue)]
   }
   manifest.guarantees = aggregateGuarantees(manifest.pages, false, manifest.guarantees.linguistic)
   await persistTransition(manifest, deps, onChange)
@@ -256,12 +260,6 @@ async function bindAndStageSources(
     signal.throwIfAborted()
     let bytes = firstSnapshots.get(page.pageId)?.bytes
     if (!bytes) {
-      const staged = await deps.artifacts.read(page.sourceHash, 'source.pdf')
-      signal.throwIfAborted()
-      if (staged && (await sha256(staged)) === page.sourceHash) {
-        signal.throwIfAborted()
-        continue
-      }
       const current = await deps.readCurrentPage(page.pageId)
       signal.throwIfAborted()
       if (
@@ -281,6 +279,12 @@ async function bindAndStageSources(
           onChange
         )
         return false
+      }
+      const staged = await deps.artifacts.read(page.sourceHash, 'source.pdf')
+      signal.throwIfAborted()
+      if (staged && (await sha256(staged)) === page.sourceHash) {
+        signal.throwIfAborted()
+        continue
       }
       bytes = Uint8Array.from(current.bytes)
     }
@@ -407,7 +411,7 @@ export async function runTranslationJob(
       responseHash: response.responseHash,
       candidateHash: undefined,
       state: 'translated',
-      issues: []
+      issues: modificationIssues(manifest.pages[index])
     }
     manifest.pages[index] = page
     signal.throwIfAborted()
@@ -450,7 +454,7 @@ export async function runTranslationJob(
       signal.throwIfAborted()
     }
     if (!eligible) {
-      const issues = candidate.issues.some(({ severity }) => severity === 'blocking')
+      const candidateIssues = candidate.issues.some(({ severity }) => severity === 'blocking')
         ? candidate.issues.map(cloneIssue)
         : [
             ...candidate.issues.map(cloneIssue),
@@ -460,6 +464,7 @@ export async function runTranslationJob(
               'Candidate failed integrity or structural eligibility checks'
             )
           ]
+      const issues = [...modificationIssues(page), ...candidateIssues]
       manifest.pages[index] = {
         ...page,
         candidateHash: blobMatches ? candidate.hash : undefined,
@@ -631,23 +636,28 @@ export function invalidateTranslationManifestForPages(
   pageIds: readonly string[]
 ): TranslationJobManifest {
   const manifest = cloneManifest(incoming)
+  if (manifest.state === 'applied' || manifest.state === 'cancelled') return manifest
   const affected = new Set(pageIds)
   let invalidated = false
   manifest.pages = manifest.pages.map((page) => {
     if (!affected.has(page.pageId) || !page.candidateHash) return page
     invalidated = true
-    if (page.issues.some(({ code }) => code === 'modified-after-check')) return page
+    const issues = page.issues.some(({ code }) => code === 'modified-after-check')
+      ? page.issues
+      : [
+          ...page.issues,
+          {
+            code: 'modified-after-check' as const,
+            severity: 'blocking' as const,
+            pageId: page.pageId,
+            message: 'Page content changed after structural translation checks'
+          }
+        ]
     return {
       ...page,
-      issues: [
-        ...page.issues,
-        {
-          code: 'modified-after-check',
-          severity: 'blocking',
-          pageId: page.pageId,
-          message: 'Page content changed after structural translation checks'
-        }
-      ]
+      candidateHash: undefined,
+      state: 'failed',
+      issues
     }
   })
   if (invalidated) {

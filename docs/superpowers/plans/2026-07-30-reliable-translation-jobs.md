@@ -739,8 +739,11 @@ undo/redo in `App.tsx`.
 - [ ] **Step 4: Bind reports to current page hashes**
 
 After any chat, manual, undo, redo, or form mutation affecting a translated page, compare current
-source hashes to the manifest candidate hashes. Mark that page `modified-after-check` and remove
-its passed structural status until QA is rerun.
+source hashes to the manifest candidate hashes. For a non-terminal job, mark that page
+`modified-after-check`, move it to `failed`, clear its `candidateHash`, and remove its passed
+structural status while retaining the staged request/response. A retry must rebuild and validate a
+new candidate; only an eligible candidate may replace the invalidation issue and restore
+`candidate-ready`.
 
 Expose a small page-mutation event boundary from the collection/App layer so Task 8 can subscribe
 the active manifest. Translation apply itself is exempt; its later undo/redo is not. Invalidation

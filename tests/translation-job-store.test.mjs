@@ -515,3 +515,42 @@ test('a failed job may retry through running but cannot jump directly to ready',
   await store.writeManifest(running)
   assert.equal((await store.readManifest(preflight.jobId)).state, 'running')
 })
+
+test('the store accepts invalidated candidate rebuild only through failed and running', async () => {
+  const root = await temporaryRoot()
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const preflight = manifestAt('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+  const running = boundRunning(preflight)
+  const { ready } = await writeReady(store, preflight)
+  const invalidated = {
+    ...ready,
+    state: 'failed',
+    guarantees: { ...ready.guarantees, pdfStructure: 'not-checked' },
+    pages: ready.pages.map((page) => ({
+      ...page,
+      candidateHash: undefined,
+      state: 'failed',
+      issues: [
+        {
+          code: 'modified-after-check',
+          severity: 'blocking',
+          pageId: page.pageId,
+          message: 'changed after QA'
+        }
+      ]
+    }))
+  }
+  await store.writeManifest(invalidated)
+  const retrying = { ...invalidated, state: 'running' }
+  await store.writeManifest(retrying)
+  const translated = {
+    ...retrying,
+    pages: retrying.pages.map((page) => ({ ...page, state: 'translated' }))
+  }
+  await store.writeManifest(translated)
+  const rebuilt = readyManifest(running)
+  await store.writeManifest({ ...rebuilt, state: 'running' })
+  await store.writeManifest(rebuilt)
+
+  assert.equal((await store.readManifest(preflight.jobId)).state, 'ready')
+})

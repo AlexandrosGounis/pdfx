@@ -1119,7 +1119,8 @@ test('chat, manual, form, undo, and redo invalidation is irreversible and dedupl
     current.pages[0].issues.filter(({ code }) => code === 'modified-after-check').length,
     1
   )
-  assert.equal(current.pages[0].candidateHash, 'b'.repeat(64))
+  assert.equal(current.pages[0].state, 'failed')
+  assert.equal(current.pages[0].candidateHash, undefined)
   assert.deepEqual(current.pages[1].issues, [])
   unsubscribe()
   const snapshot = current
@@ -1139,6 +1140,8 @@ test('modified-after-check is blocking and prevents apply until QA is rerun', as
 
   assert.equal(invalidated.state, 'failed')
   assert.equal(invalidated.guarantees.pdfStructure, 'not-checked')
+  assert.equal(invalidated.pages[0].state, 'failed')
+  assert.equal(invalidated.pages[0].candidateHash, undefined)
   assert.equal(
     invalidated.pages[0].issues.find(({ code }) => code === 'modified-after-check').severity,
     'blocking'
@@ -1148,6 +1151,112 @@ test('modified-after-check is blocking and prevents apply until QA is rerun', as
     /not ready|structural|modified/i
   )
   assert.deepEqual(env.applied, [])
+})
+
+test('an invalidated ready job rebuilds QA from its cached response before becoming ready', async () => {
+  const env = await harness(['page-1'])
+  const ready = await runTranslationJob(
+    env.manifest,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+  const invalidated = invalidateTranslationManifestForPages(ready, ['page-1'])
+  env.translated.length = 0
+  env.built.length = 0
+  env.persisted.length = 0
+
+  const resumed = await runTranslationJob(
+    invalidated,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+
+  assert.equal(resumed.state, 'ready')
+  assert.equal(resumed.pages[0].state, 'candidate-ready')
+  assert.match(resumed.pages[0].candidateHash, /^[a-f0-9]{64}$/)
+  assert.deepEqual(env.translated, [])
+  assert.deepEqual(env.built, ['page-1'])
+  const translated = env.persisted.find(({ pages }) => pages[0].state === 'translated')
+  const candidateReady = env.persisted.find(({ pages }) => pages[0].state === 'candidate-ready')
+  assert.equal(
+    translated.pages[0].issues.some(({ code }) => code === 'modified-after-check'),
+    true
+  )
+  assert.equal(
+    candidateReady.pages[0].issues.some(({ code }) => code === 'modified-after-check'),
+    false
+  )
+})
+
+test('blocked rebuilt QA keeps the invalidation honest and the job failed', async () => {
+  const env = await harness(['page-1'])
+  const ready = await runTranslationJob(
+    env.manifest,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+  const invalidated = invalidateTranslationManifestForPages(ready, ['page-1'])
+  env.candidates.set('page-1', await blockingCandidate('page-1'))
+  env.built.length = 0
+
+  const resumed = await runTranslationJob(
+    invalidated,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+
+  assert.equal(resumed.state, 'failed')
+  assert.equal(resumed.pages[0].state, 'failed')
+  assert.deepEqual(env.built, ['page-1'])
+  assert.equal(
+    resumed.pages[0].issues.some(({ code }) => code === 'modified-after-check'),
+    true
+  )
+  assert.equal(
+    resumed.pages[0].issues.some(({ severity }) => severity === 'blocking'),
+    true
+  )
+})
+
+test('an invalidated job refuses a changed durable source instead of rebinding it', async () => {
+  const env = await harness(['page-1'])
+  const ready = await runTranslationJob(
+    env.manifest,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+  const invalidated = invalidateTranslationManifestForPages(ready, ['page-1'])
+  const frozenSourceHash = invalidated.pages[0].sourceHash
+  const frozenSourcePageIndex = invalidated.pages[0].sourcePageIndex
+  env.current.set('page-1', {
+    bytes: new Uint8Array([37, 80, 68, 70, 99, 10]),
+    pageIndex: frozenSourcePageIndex,
+    revision: 'external-revision'
+  })
+  env.translated.length = 0
+  env.built.length = 0
+
+  const resumed = await runTranslationJob(
+    invalidated,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+
+  assert.equal(resumed.state, 'failed')
+  assert.equal(resumed.pages[0].sourceHash, frozenSourceHash)
+  assert.equal(resumed.pages[0].sourcePageIndex, frozenSourcePageIndex)
+  assert.equal(
+    resumed.pages[0].issues.some(({ code }) => code === 'page-geometry'),
+    true
+  )
+  assert.deepEqual(env.translated, [])
+  assert.deepEqual(env.built, [])
 })
 
 test('each mutation listener receives its own frozen event snapshot', () => {
