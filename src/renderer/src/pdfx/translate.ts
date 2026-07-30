@@ -11,6 +11,7 @@ import type { PickedFont } from './translate-fonts'
 import {
   CHAIN_GAP_MAX_EM,
   breaksPositionChain,
+  diagnoseSegmentFits,
   fitSegments,
   needsSampledColor,
   safeWidth
@@ -160,6 +161,12 @@ function nextReplacedStarts(inputs: FitInput[], page: PDFPage): Map<number, numb
 
 export interface RewriteOptions {
   coverOnly?: boolean
+}
+
+export interface RewriteDiagnostics {
+  minimumScale: number
+  fallbackSegments: number[]
+  unresolvedSegments: number[]
 }
 
 /**
@@ -338,12 +345,12 @@ function segmentFlowRights(segments: PageSegment[], visualWidth: number): Map<nu
   return rights
 }
 
-export async function rewritePageSegments(
+export async function rewritePageSegmentsDetailed(
   entry: PageEntry,
   replacements: SegmentReplacement[],
   allSegments: PageSegment[] = [],
   options: RewriteOptions = {}
-): Promise<Uint8Array> {
+): Promise<{ bytes: Uint8Array; diagnostics: RewriteDiagnostics }> {
   const coverOnly = options.coverOnly === true
   const lineFill = coverOnly ? [] : lineFillReplacements(replacements, allSegments, entry.width)
   const { doc, glyphs, bytes, sampler } = await scrubbedPageDoc(
@@ -437,5 +444,29 @@ export async function rewritePageSegments(
   for (const f of fitted) {
     drawFitted(page, f)
   }
-  return doc.save()
+  const fitDiagnostics = diagnoseSegmentFits(fitted)
+  const fallbackSegments = inputs
+    .filter(({ segment, picked }) => {
+      const sourceName = normalizeFontName(segment.fontName)
+      const pickedName = normalizeFontName(picked.font.name)
+      return sourceName.length === 0 || sourceName !== pickedName
+    })
+    .map(({ segment }) => segment.index)
+
+  return {
+    bytes: await doc.save(),
+    diagnostics: {
+      ...fitDiagnostics,
+      fallbackSegments: [...new Set(fallbackSegments)]
+    }
+  }
+}
+
+export async function rewritePageSegments(
+  entry: PageEntry,
+  replacements: SegmentReplacement[],
+  allSegments: PageSegment[] = [],
+  options: RewriteOptions = {}
+): Promise<Uint8Array> {
+  return (await rewritePageSegmentsDetailed(entry, replacements, allSegments, options)).bytes
 }

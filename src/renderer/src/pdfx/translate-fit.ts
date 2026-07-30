@@ -40,6 +40,34 @@ export interface FittedSegment {
   visualX?: number
 }
 
+export interface SegmentFitDiagnostics {
+  minimumScale: number
+  unresolvedSegments: number[]
+}
+
+/**
+ * A horizontal scale below the provider-facing legibility budget means fitting exhausted the
+ * supported rewrite envelope. Keep producing bytes for QA, but report the segment as unresolved
+ * so the candidate boundary can fail closed.
+ */
+export function diagnoseSegmentFits(fitted: readonly FittedSegment[]): SegmentFitDiagnostics {
+  const minimumScale =
+    fitted.length === 0
+      ? 1
+      : Math.min(...fitted.map(({ scale }) => (Number.isFinite(scale) ? scale : 0)))
+  const unresolvedSegments = fitted
+    .filter(
+      ({ size, scale }) =>
+        !Number.isFinite(size) ||
+        !Number.isFinite(scale) ||
+        size <= 0 ||
+        scale < MIN_CONDENSE - FIT_EPSILON
+    )
+    .map(({ segment }) => segment.index)
+
+  return { minimumScale, unresolvedSegments: [...new Set(unresolvedSegments)] }
+}
+
 export function safeWidth(font: PDFFont, text: string, size: number): number {
   try {
     return font.widthOfTextAtSize(text, size)

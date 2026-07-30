@@ -1,0 +1,548 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { after, before, test } from 'node:test'
+import { createCanvas, DOMMatrix, ImageData, Path2D } from '@napi-rs/canvas'
+import fontkit from '@pdf-lib/fontkit'
+import { PDFDocument, degrees } from 'pdf-lib'
+import 'pdfjs-dist/legacy/build/pdf.mjs'
+import { createServer } from 'vite'
+import {
+  buildFormArtworkFixture,
+  buildTranslationFixture
+} from './helpers/translation-fixtures.mjs'
+
+let server
+let buildPageCandidate
+let candidateBytesMatchHash
+let comparePageArtwork
+let extractPageSegments
+let isCandidateEligible
+let loadSource
+let measureRenderedInkColor
+let pagesFromSource
+let rewritePageSegments
+let rewritePageSegmentsDetailed
+let validatePageCandidate
+
+const originalDocument = globalThis.document
+const originalDOMMatrix = globalThis.DOMMatrix
+const originalFetch = globalThis.fetch
+const originalImageData = globalThis.ImageData
+const originalPath2D = globalThis.Path2D
+
+before(async () => {
+  globalThis.DOMMatrix = DOMMatrix
+  globalThis.ImageData = ImageData
+  globalThis.Path2D = Path2D
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas')
+      return createCanvas(1, 1)
+    }
+  }
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    const prefix = 'pdfx-assets://pdf/'
+    if (url.startsWith(prefix)) {
+      return new Response(fs.readFileSync(`resources/pdf/${url.slice(prefix.length)}`))
+    }
+    return originalFetch(input, init)
+  }
+  server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true },
+    appType: 'custom',
+    logLevel: 'silent'
+  })
+  ;({ buildPageCandidate, candidateBytesMatchHash, isCandidateEligible, validatePageCandidate } =
+    await server.ssrLoadModule('/src/renderer/src/translation/candidate.ts'))
+  ;({ comparePageArtwork, measureRenderedInkColor } = await server.ssrLoadModule(
+    '/src/renderer/src/translation/qa-artwork.ts'
+  ))
+  ;({ extractPageSegments } = await server.ssrLoadModule('/src/renderer/src/ai/page-segments.ts'))
+  ;({ loadSource, pagesFromSource } = await server.ssrLoadModule(
+    '/src/renderer/src/pdfx/source.ts'
+  ))
+  ;({ rewritePageSegments, rewritePageSegmentsDetailed } = await server.ssrLoadModule(
+    '/src/renderer/src/pdfx/translate.ts'
+  ))
+})
+
+after(async () => {
+  await server?.close()
+  globalThis.document = originalDocument
+  globalThis.DOMMatrix = originalDOMMatrix
+  globalThis.fetch = originalFetch
+  globalThis.ImageData = originalImageData
+  globalThis.Path2D = originalPath2D
+})
+
+async function pageFixture(name, pageId = name) {
+  const bytes = Uint8Array.from(await buildTranslationFixture(name))
+  const { source, sizes } = await loadSource(bytes)
+  const [entry] = pagesFromSource(source, sizes, [0])
+  entry.id = pageId
+  const segments = await extractPageSegments(entry)
+  return { bytes, entry, segments }
+}
+
+async function disposeFixture(fixture) {
+  await fixture.entry.source.pdf.destroy().catch(() => undefined)
+}
+
+function responseFor(segments, textFor = (segment) => segment.text) {
+  return {
+    requestHash: 'a'.repeat(64),
+    responseHash: 'b'.repeat(64),
+    replacements: segments.map((segment) => ({
+      segment: segment.index,
+      text: textFor(segment)
+    }))
+  }
+}
+
+async function mutatePdf(bytes, mutate) {
+  const doc = await PDFDocument.load(bytes)
+  await mutate(doc)
+  return Uint8Array.from(await doc.save())
+}
+
+async function documentWithFixtureFont(size = [360, 160]) {
+  const doc = await PDFDocument.create()
+  doc.registerFontkit(fontkit)
+  const font = await doc.embedFont(fs.readFileSync('resources/pdf/DejaVuSans.ttf'))
+  const page = doc.addPage(size)
+  return { doc, font, page }
+}
+
+function blockingCodes(candidate) {
+  return candidate.issues
+    .filter((issue) => issue.severity === 'blocking')
+    .map((issue) => issue.code)
+}
+
+test('builds an owned immutable candidate without mutating the visible page source', async () => {
+  const fixture = await pageFixture('multi-run-reflow')
+  try {
+    const sourceBefore = Uint8Array.from(fixture.entry.source.bytes)
+    const candidate = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response: responseFor(fixture.segments, () => 'Version française plus longue')
+    })
+
+    assert.deepEqual(fixture.entry.source.bytes, sourceBefore)
+    assert.notStrictEqual(candidate.bytes, fixture.entry.source.bytes)
+    assert.match(candidate.hash, /^[a-f0-9]{64}$/)
+    assert.equal(await candidateBytesMatchHash(candidate), true)
+    assert.equal(candidate.pageId, fixture.entry.id)
+    assert.equal(candidate.guarantees.linguistic, 'not-reviewed')
+    assert.equal(isCandidateEligible(candidate), true)
+
+    const first = candidate.bytes[0]
+    fixture.entry.source.bytes[0] ^= 0xff
+    assert.equal(candidate.bytes[0], first)
+    candidate.bytes[0] ^= 0xff
+    assert.equal(await candidateBytesMatchHash(candidate), false)
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('keeps the legacy rewrite wrapper byte-for-byte compatible with detailed output', async () => {
+  const fixture = await pageFixture('accent-fallback')
+  try {
+    const replacements = fixture.segments.map((segment) => ({
+      segment,
+      text: 'Débridement et sécurité renforcée'
+    }))
+    const legacy = await rewritePageSegments(fixture.entry, replacements, fixture.segments, {})
+    const detailed = await rewritePageSegmentsDetailed(
+      fixture.entry,
+      replacements,
+      fixture.segments,
+      {}
+    )
+
+    assert.deepEqual(legacy, detailed.bytes)
+    assert.ok(detailed.diagnostics.minimumScale > 0)
+    assert.deepEqual(detailed.diagnostics.unresolvedSegments, [])
+    assert.deepEqual(detailed.diagnostics.fallbackSegments, [fixture.segments[0].index])
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('blocks unknown, missing, duplicate, and reordered replacement indices before rewrite', async () => {
+  const fixture = await pageFixture('source-colour')
+  try {
+    const index = fixture.segments[0].index
+    const invalidResponses = [
+      [{ segment: index + 99, text: 'Inconnu' }],
+      [],
+      [
+        { segment: index, text: 'Premier' },
+        { segment: index, text: 'Doublon' }
+      ]
+    ]
+    for (const replacements of invalidResponses) {
+      const candidate = await buildPageCandidate({
+        pageId: fixture.entry.id,
+        entry: fixture.entry,
+        segments: fixture.segments,
+        response: {
+          requestHash: 'a'.repeat(64),
+          responseHash: 'b'.repeat(64),
+          replacements
+        }
+      })
+      assert.ok(blockingCodes(candidate).includes('unknown-segment'))
+      assert.equal(isCandidateEligible(candidate), false)
+      assert.deepEqual(candidate.bytes, fixture.bytes)
+    }
+
+    const citation = await pageFixture('superscript-citation')
+    try {
+      const reversed = [...responseFor(citation.segments).replacements].reverse()
+      const candidate = await buildPageCandidate({
+        pageId: citation.entry.id,
+        entry: citation.entry,
+        segments: citation.segments,
+        response: {
+          requestHash: 'a'.repeat(64),
+          responseHash: 'b'.repeat(64),
+          replacements: reversed
+        }
+      })
+      assert.ok(blockingCodes(candidate).includes('unknown-segment'))
+      assert.equal(isCandidateEligible(candidate), false)
+    } finally {
+      await disposeFixture(citation)
+    }
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('blocks changed page boxes and rotations after reloading candidate bytes', async () => {
+  const fixture = await pageFixture('second-pass-editability')
+  try {
+    const response = responseFor(fixture.segments)
+    for (const candidateBytes of [
+      await mutatePdf(fixture.bytes, (doc) => doc.getPage(0).setSize(420, 160)),
+      await mutatePdf(fixture.bytes, (doc) => doc.getPage(0).setRotation(degrees(90)))
+    ]) {
+      const candidate = await validatePageCandidate({
+        pageId: fixture.entry.id,
+        entry: fixture.entry,
+        segments: fixture.segments,
+        response,
+        candidateBytes,
+        diagnostics: {
+          minimumScale: 1,
+          fallbackSegments: [],
+          unresolvedSegments: []
+        }
+      })
+      assert.ok(blockingCodes(candidate).includes('page-geometry'))
+      assert.equal(isCandidateEligible(candidate), false)
+    }
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('blocks protected-token multiplicity and unreadable replacement output', async () => {
+  const fixture = await pageFixture('accent-fallback')
+  try {
+    const sourceFixture = await documentWithFixtureFont()
+    sourceFixture.page.drawText('Dose 5, 5 and ID ABC_9', {
+      x: 42,
+      y: 82,
+      size: 16,
+      font: sourceFixture.font
+    })
+    const sourceBytes = Uint8Array.from(await sourceFixture.doc.save())
+    const { source, sizes } = await loadSource(sourceBytes)
+    const [entry] = pagesFromSource(source, sizes, [0])
+    const segments = await extractPageSegments(entry)
+    const response = responseFor(segments, () => 'Dose 5 et identifiant')
+    const badDoc = await PDFDocument.create()
+    badDoc.addPage([360, 160])
+    const unreadableBytes = Uint8Array.from(await badDoc.save())
+
+    const candidate = await validatePageCandidate({
+      pageId: 'missing-output',
+      entry,
+      segments,
+      response,
+      candidateBytes: unreadableBytes,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+
+    assert.ok(blockingCodes(candidate).includes('missing-token'))
+    assert.ok(blockingCodes(candidate).includes('font-fit'))
+    assert.equal(isCandidateEligible(candidate), false)
+    await source.pdf.destroy()
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('blocks unresolved overflow diagnostics and accepts readable accent fallback', async () => {
+  const fixture = await pageFixture('accent-fallback')
+  try {
+    const response = responseFor(fixture.segments, () => 'Débridement et sécurité')
+    const readable = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response
+    })
+    assert.equal(blockingCodes(readable).includes('font-fit'), false)
+
+    const overflow = await validatePageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response,
+      candidateBytes: readable.bytes,
+      diagnostics: {
+        minimumScale: 0.7,
+        fallbackSegments: [fixture.segments[0].index],
+        unresolvedSegments: [fixture.segments[0].index]
+      }
+    })
+    assert.ok(blockingCodes(overflow).includes('font-fit'))
+    assert.equal(isCandidateEligible(overflow), false)
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('blocks extracted replacement text whose glyphs render invisibly', async () => {
+  const fixture = await pageFixture('accent-fallback')
+  try {
+    const invisible = await documentWithFixtureFont()
+    const text = 'Débridement et sécurité'
+    invisible.page.drawText(text, {
+      x: 42,
+      y: 88,
+      size: 18,
+      font: invisible.font,
+      opacity: 0
+    })
+    const candidateBytes = Uint8Array.from(await invisible.doc.save())
+    const invisibleSource = await loadSource(candidateBytes)
+    const [invisibleEntry] = pagesFromSource(invisibleSource.source, invisibleSource.sizes, [0])
+    assert.match(
+      (await extractPageSegments(invisibleEntry)).map((segment) => segment.text).join(' '),
+      /Débridement/
+    )
+    await invisibleSource.source.pdf.destroy()
+    const candidate = await validatePageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response: responseFor(fixture.segments, () => text),
+      candidateBytes,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+
+    assert.ok(blockingCodes(candidate).includes('font-fit'))
+    assert.equal(isCandidateEligible(candidate), false)
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('reports new rectangle intersections as warning-only', async () => {
+  const fixture = await pageFixture('multi-run-reflow')
+  try {
+    const candidateFixture = await documentWithFixtureFont([500, 180])
+    candidateFixture.page.drawText('Alpha', {
+      x: 48,
+      y: 110,
+      size: 18,
+      font: candidateFixture.font
+    })
+    candidateFixture.page.drawText('Beta', {
+      x: 50,
+      y: 110,
+      size: 18,
+      font: candidateFixture.font
+    })
+    const candidateBytes = Uint8Array.from(await candidateFixture.doc.save())
+    const response = responseFor(fixture.segments, () => 'Alpha Beta')
+    const candidate = await validatePageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response,
+      candidateBytes,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+
+    assert.ok(candidate.issues.some((issue) => issue.code === 'possible-overlap'))
+    assert.equal(
+      candidate.issues.find((issue) => issue.code === 'possible-overlap').severity,
+      'warning'
+    )
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('raster shadow warns for removed Form artwork and stays quiet for corrected output', async () => {
+  const sourceBytes = Uint8Array.from(
+    await buildFormArtworkFixture({ trailingPageSizedDecoration: true })
+  )
+  const { source, sizes } = await loadSource(sourceBytes)
+  const [entry] = pagesFromSource(source, sizes, [0])
+  const segments = await extractPageSegments(entry)
+  try {
+    const brokenFixture = await documentWithFixtureFont([200, 200])
+    brokenFixture.page.drawText('public', {
+      x: 30,
+      y: 120,
+      size: 20,
+      font: brokenFixture.font
+    })
+    const brokenBytes = Uint8Array.from(await brokenFixture.doc.save())
+    const corrected = await buildPageCandidate({
+      pageId: 'form-artwork',
+      entry,
+      segments,
+      response: responseFor(segments, () => 'public')
+    })
+    const correctedSource = await loadSource(corrected.bytes)
+    const [correctedEntry] = pagesFromSource(correctedSource.source, correctedSource.sizes, [0])
+    const correctedSegments = await extractPageSegments(correctedEntry)
+
+    const brokenMetrics = await comparePageArtwork({
+      sourceBytes,
+      sourcePageIndex: 0,
+      candidateBytes: brokenBytes,
+      candidatePageIndex: 0,
+      sourceTextRects: segments.map((segment) => segment.rect),
+      candidateTextRects: [{ x: 0.1, y: 0.25, w: 0.45, h: 0.2 }]
+    })
+    const correctedMetrics = await comparePageArtwork({
+      sourceBytes,
+      sourcePageIndex: 0,
+      candidateBytes: corrected.bytes,
+      candidatePageIndex: 0,
+      sourceTextRects: segments.map((segment) => segment.rect),
+      candidateTextRects: correctedSegments.map((segment) => segment.rect)
+    })
+
+    assert.equal(brokenMetrics.warning, true)
+    assert.ok(brokenMetrics.changedPixelRatio > correctedMetrics.changedPixelRatio)
+    assert.equal(correctedMetrics.warning, false)
+    assert.equal(
+      corrected.issues.some((issue) => issue.code === 'possible-artwork-drift'),
+      false
+    )
+    assert.equal(isCandidateEligible(corrected), true)
+
+    const brokenCandidate = await validatePageCandidate({
+      pageId: 'form-artwork-broken',
+      entry,
+      segments,
+      response: responseFor(segments, () => 'public'),
+      candidateBytes: brokenBytes,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+    assert.equal(
+      brokenCandidate.issues.find((issue) => issue.code === 'possible-artwork-drift').severity,
+      'warning'
+    )
+    assert.equal(isCandidateEligible(brokenCandidate), true)
+    await correctedSource.source.pdf.destroy()
+  } finally {
+    await source.pdf.destroy()
+  }
+})
+
+test('preserves source colour artwork, citations, multi-run output, and second-pass editability', async () => {
+  for (const name of [
+    'source-colour',
+    'superscript-citation',
+    'multi-run-reflow',
+    'second-pass-editability'
+  ]) {
+    const fixture = await pageFixture(name)
+    try {
+      const first = await buildPageCandidate({
+        pageId: name,
+        entry: fixture.entry,
+        segments: fixture.segments,
+        response: responseFor(fixture.segments, (segment) => {
+          if (name === 'source-colour') return 'Teinte préservée'
+          if (name === 'superscript-citation') {
+            return segment.text === '5' ? '5' : 'réparties en 2 catégories'
+          }
+          if (name === 'multi-run-reflow') return 'Métrique principale secondaire'
+          return segment.text.replace('Texte', 'Contenu')
+        })
+      })
+      assert.equal(isCandidateEligible(first), true, `${name} first pass`)
+      assert.equal(
+        first.issues.some((issue) => issue.code === 'possible-artwork-drift'),
+        false,
+        `${name} artwork`
+      )
+
+      if (name === 'source-colour') {
+        const loaded = await loadSource(first.bytes)
+        const [entry] = pagesFromSource(loaded.source, loaded.sizes, [0])
+        const segments = await extractPageSegments(entry)
+        const sourceColor = await measureRenderedInkColor(
+          fixture.bytes,
+          0,
+          fixture.segments[0].rect
+        )
+        const candidateColor = await measureRenderedInkColor(first.bytes, 0, segments[0].rect)
+        assert.ok(sourceColor)
+        assert.ok(candidateColor)
+        assert.ok(
+          sourceColor.every((channel, index) => Math.abs(channel - candidateColor[index]) < 18)
+        )
+        await loaded.source.pdf.destroy()
+      }
+
+      if (name === 'second-pass-editability') {
+        const loaded = await loadSource(first.bytes)
+        const [entry] = pagesFromSource(loaded.source, loaded.sizes, [0])
+        const segments = await extractPageSegments(entry)
+        const second = await buildPageCandidate({
+          pageId: `${name}-2`,
+          entry,
+          segments,
+          response: responseFor(segments, (segment) => segment.text.replace('Contenu', 'Version'))
+        })
+        assert.equal(isCandidateEligible(second), true)
+        await loaded.source.pdf.destroy()
+      }
+    } finally {
+      await disposeFixture(fixture)
+    }
+  }
+})
