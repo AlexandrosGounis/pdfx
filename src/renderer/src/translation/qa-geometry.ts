@@ -1,28 +1,62 @@
 import { OPS } from 'pdfjs-dist'
 import type { PDFPageProxy } from 'pdfjs-dist'
+import { PDFDocument } from 'pdf-lib'
 import type { PageSegment } from '../ai/page-segments'
 import type { MarkRect } from '../edit/types'
+import { CHAIN_GAP_MAX_EM } from '../pdfx/translate-fit'
+import { normalizeFontName } from '../pdfx/source-fonts'
 import { compareCriticalTokens } from './critical-tokens'
 import type { TranslationIssue } from './types'
 
 const PAGE_BOX_EPSILON = 0.01
 const OVERLAP_MIN_AREA_RATIO = 0.02
 
-interface PageSignature {
-  box: [number, number, number, number]
+type Box = [number, number, number, number]
+
+export interface EffectivePageGeometry {
+  mediaBox: Box
+  cropBox: Box
+  bleedBox: Box
+  trimBox: Box
+  artBox: Box
   rotation: number
 }
 
 const normalizedRotation = (rotation: number): number => ((rotation % 360) + 360) % 360
 
-const pageSignature = (page: PDFPageProxy): PageSignature => ({
-  box: [page.view[0], page.view[1], page.view[2], page.view[3]],
-  rotation: normalizedRotation(page.rotate)
-})
+const boxTuple = (box: { x: number; y: number; width: number; height: number }): Box => [
+  box.x,
+  box.y,
+  box.width,
+  box.height
+]
 
-const samePageBox = (left: PageSignature, right: PageSignature): boolean =>
+export async function readEffectivePageGeometry(
+  bytes: Uint8Array,
+  pageIndex: number
+): Promise<EffectivePageGeometry> {
+  const document = await PDFDocument.load(Uint8Array.from(bytes), { ignoreEncryption: true })
+  const page = document.getPage(pageIndex)
+  return {
+    mediaBox: boxTuple(page.getMediaBox()),
+    cropBox: boxTuple(page.getCropBox()),
+    bleedBox: boxTuple(page.getBleedBox()),
+    trimBox: boxTuple(page.getTrimBox()),
+    artBox: boxTuple(page.getArtBox()),
+    rotation: normalizedRotation(page.getRotation().angle)
+  }
+}
+
+const sameBox = (left: Box, right: Box): boolean =>
+  left.every((value, index) => Math.abs(value - right[index]) <= PAGE_BOX_EPSILON)
+
+const samePageGeometry = (left: EffectivePageGeometry, right: EffectivePageGeometry): boolean =>
   left.rotation === right.rotation &&
-  left.box.every((value, index) => Math.abs(value - right.box[index]) <= PAGE_BOX_EPSILON)
+  sameBox(left.mediaBox, right.mediaBox) &&
+  sameBox(left.cropBox, right.cropBox) &&
+  sameBox(left.bleedBox, right.bleedBox) &&
+  sameBox(left.trimBox, right.trimBox) &&
+  sameBox(left.artBox, right.artBox)
 
 const normalizedText = (text: string): string => text.normalize('NFC').replace(/\s+/gu, ' ').trim()
 
@@ -61,11 +95,11 @@ function suspiciousIntersectionCount(segments: readonly PageSegment[]): number {
 
 export interface GeometryQaInput {
   pageId: string
-  sourcePage: PDFPageProxy
-  candidatePage: PDFPageProxy
+  sourceGeometry: EffectivePageGeometry
+  candidateGeometry: EffectivePageGeometry
   sourceSegments: readonly PageSegment[]
   candidateSegments: readonly PageSegment[]
-  replacementTexts: readonly string[]
+  replacements: readonly { segment: number; text: string }[]
 }
 
 interface TextPaintState {
@@ -159,9 +193,125 @@ export async function unreadableReplacementGlyphs(
   return unreadable
 }
 
+const sameReflowStyle = (left: PageSegment, right: PageSegment): boolean =>
+  left.family === right.family &&
+  left.bold === right.bold &&
+  left.italic === right.italic &&
+  left.condensed === right.condensed &&
+  normalizeFontName(left.fontName) === normalizeFontName(right.fontName) &&
+  Math.abs(left.fontSize - right.fontSize) < 0.25
+
+function reflowGroups(segments: readonly PageSegment[], visualWidth: number): PageSegment[][] {
+  const parent = segments.map((_, index) => index)
+  const find = (index: number): number => {
+    if (parent[index] !== index) parent[index] = find(parent[index])
+    return parent[index]
+  }
+  const union = (left: number, right: number): void => {
+    const leftRoot = find(left)
+    const rightRoot = find(right)
+    if (leftRoot !== rightRoot) parent[rightRoot] = leftRoot
+  }
+  for (let left = 0; left < segments.length; left++) {
+    for (let right = left + 1; right < segments.length; right++) {
+      const a = segments[left]
+      const b = segments[right]
+      if (a.block !== b.block || !sameReflowStyle(a, b)) continue
+      const tolerance = CHAIN_GAP_MAX_EM * Math.max(a.fontSize, b.fontSize)
+      const connected =
+        a.line === b.line
+          ? Math.max(
+              0,
+              Math.max(a.baselineX, b.baselineX) * visualWidth -
+                Math.min(
+                  a.baselineX * visualWidth + a.widthPts,
+                  b.baselineX * visualWidth + b.widthPts
+                )
+            ) <= tolerance
+          : Math.abs(a.baselineX - b.baselineX) * visualWidth <= tolerance
+      if (connected) union(left, right)
+    }
+  }
+  const groups = new Map<number, PageSegment[]>()
+  for (const [index, segment] of segments.entries()) {
+    const root = find(index)
+    const group = groups.get(root) ?? []
+    group.push(segment)
+    groups.set(root, group)
+  }
+  return [...groups.values()]
+}
+
+const sameVisualStyle = (left: PageSegment, right: PageSegment): boolean =>
+  left.family === right.family &&
+  left.bold === right.bold &&
+  left.italic === right.italic &&
+  left.condensed === right.condensed
+
+function sourceDistance(candidate: PageSegment, source: PageSegment): number {
+  const horizontal =
+    candidate.baselineX < source.rect.x
+      ? source.rect.x - candidate.baselineX
+      : candidate.baselineX > source.rect.x + source.rect.w
+        ? candidate.baselineX - (source.rect.x + source.rect.w)
+        : 0
+  return Math.abs(candidate.baselineY - source.baselineY) * 4 + horizontal
+}
+
+function validateReplacementRegions(input: GeometryQaInput): TranslationIssue[] {
+  const replacementByIndex = new Map(
+    input.replacements.map((replacement) => [replacement.segment, replacement.text])
+  )
+  const crop = input.sourceGeometry.cropBox
+  const rotated = input.sourceGeometry.rotation === 90 || input.sourceGeometry.rotation === 270
+  const visualWidth = rotated ? crop[3] : crop[2]
+  const groups = reflowGroups(input.sourceSegments, visualWidth)
+  const assigned = new Map<PageSegment[], PageSegment[]>()
+  for (const candidate of input.candidateSegments) {
+    const styledSources = input.sourceSegments.filter((source) =>
+      sameVisualStyle(candidate, source)
+    )
+    const sources = styledSources.length > 0 ? styledSources : input.sourceSegments
+    const nearest = [...sources].sort(
+      (left, right) => sourceDistance(candidate, left) - sourceDistance(candidate, right)
+    )[0]
+    const group = groups.find((candidateGroup) => candidateGroup.includes(nearest))
+    if (!group) continue
+    const members = assigned.get(group) ?? []
+    members.push(candidate)
+    assigned.set(group, members)
+  }
+
+  const issues: TranslationIssue[] = []
+  for (const group of groups) {
+    const orderedSources = [...group].sort((left, right) => left.index - right.index)
+    const expected = normalizedText(
+      orderedSources.map(({ index }) => replacementByIndex.get(index) ?? '').join(' ')
+    )
+    const source = normalizedText(orderedSources.map(({ text }) => text).join(' '))
+    const actual = normalizedText(
+      (assigned.get(group) ?? [])
+        .sort((left, right) => left.index - right.index)
+        .map(({ text }) => text)
+        .join(' ')
+    )
+    if (actual === expected) continue
+    issues.push({
+      code: 'font-fit',
+      severity: 'blocking',
+      pageId: input.pageId,
+      message:
+        expected !== source && actual === source
+          ? `Source text remains in its rewritten region instead of replacement: ${expected.slice(0, 80)}`
+          : `Replacement is not readable in its rewritten region: ${expected.slice(0, 80)}`
+    })
+  }
+  return issues
+}
+
 export function validateCandidateGeometry(input: GeometryQaInput): TranslationIssue[] {
   const issues: TranslationIssue[] = []
-  if (!samePageBox(pageSignature(input.sourcePage), pageSignature(input.candidatePage))) {
+  if (!samePageGeometry(input.sourceGeometry, input.candidateGeometry)) {
     issues.push({
       code: 'page-geometry',
       severity: 'blocking',
@@ -181,17 +331,7 @@ export function validateCandidateGeometry(input: GeometryQaInput): TranslationIs
     })
   }
 
-  for (const replacement of input.replacementTexts) {
-    const expected = normalizedText(replacement)
-    if (expected.length > 0 && !candidateText.includes(expected)) {
-      issues.push({
-        code: 'font-fit',
-        severity: 'blocking',
-        pageId: input.pageId,
-        message: `Replacement is not readable after candidate extraction: ${expected.slice(0, 80)}`
-      })
-    }
-  }
+  issues.push(...validateReplacementRegions(input))
 
   const sourceIntersections = suspiciousIntersectionCount(input.sourceSegments)
   const candidateIntersections = suspiciousIntersectionCount(input.candidateSegments)

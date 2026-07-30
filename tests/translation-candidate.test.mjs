@@ -13,6 +13,7 @@ import {
 
 let server
 let buildPageCandidate
+let candidateBlobMatchesHash
 let candidateBytesMatchHash
 let comparePageArtwork
 let extractPageSegments
@@ -54,8 +55,13 @@ before(async () => {
     appType: 'custom',
     logLevel: 'silent'
   })
-  ;({ buildPageCandidate, candidateBytesMatchHash, isCandidateEligible, validatePageCandidate } =
-    await server.ssrLoadModule('/src/renderer/src/translation/candidate.ts'))
+  ;({
+    buildPageCandidate,
+    candidateBlobMatchesHash,
+    candidateBytesMatchHash,
+    isCandidateEligible,
+    validatePageCandidate
+  } = await server.ssrLoadModule('/src/renderer/src/translation/candidate.ts'))
   ;({ comparePageArtwork, measureRenderedInkColor } = await server.ssrLoadModule(
     '/src/renderer/src/translation/qa-artwork.ts'
   ))
@@ -138,13 +144,79 @@ test('builds an owned immutable candidate without mutating the visible page sour
     assert.equal(await candidateBytesMatchHash(candidate), true)
     assert.equal(candidate.pageId, fixture.entry.id)
     assert.equal(candidate.guarantees.linguistic, 'not-reviewed')
-    assert.equal(isCandidateEligible(candidate), true)
+    assert.equal(await isCandidateEligible(candidate), true)
 
     const first = candidate.bytes[0]
     fixture.entry.source.bytes[0] ^= 0xff
     assert.equal(candidate.bytes[0], first)
-    candidate.bytes[0] ^= 0xff
-    assert.equal(await candidateBytesMatchHash(candidate), false)
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('freezes candidate metadata and returns a fresh byte clone on every read', async () => {
+  const fixture = await pageFixture('multi-run-reflow')
+  try {
+    const candidate = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response: responseFor(fixture.segments, () => 'Version française plus longue')
+    })
+    const firstRead = candidate.bytes
+    const originalByte = firstRead[0]
+    firstRead[0] ^= 0xff
+
+    assert.notStrictEqual(candidate.bytes, firstRead)
+    assert.equal(candidate.bytes[0], originalByte)
+    assert.equal(Object.isFrozen(candidate), true)
+    assert.equal(Object.isFrozen(candidate.guarantees), true)
+    assert.equal(Object.isFrozen(candidate.issues), true)
+    assert.throws(() => {
+      candidate.guarantees.pdfStructure = 'failed'
+    }, TypeError)
+    assert.throws(() => {
+      candidate.issues.push({
+        code: 'font-fit',
+        severity: 'blocking',
+        pageId: candidate.pageId,
+        message: 'forged'
+      })
+    }, TypeError)
+
+    const blocked = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response: {
+        requestHash: 'a'.repeat(64),
+        responseHash: 'b'.repeat(64),
+        replacements: []
+      }
+    })
+    assert.equal(Object.isFrozen(blocked.issues[0]), true)
+    assert.throws(() => {
+      blocked.issues[0].message = 'mutated'
+    }, TypeError)
+
+    assert.equal(await candidateBytesMatchHash(candidate), true)
+    assert.equal(await candidateBlobMatchesHash(firstRead, candidate.hash), false)
+    assert.equal(await isCandidateEligible(candidate), true)
+    assert.equal(await isCandidateEligible({ ...candidate }), false)
+    assert.equal(
+      await isCandidateEligible({
+        ...candidate,
+        bytes: firstRead
+      }),
+      false
+    )
+    assert.equal(
+      await isCandidateEligible({
+        ...candidate,
+        hash: '0'.repeat(64)
+      }),
+      false
+    )
   } finally {
     await disposeFixture(fixture)
   }
@@ -198,7 +270,7 @@ test('blocks unknown, missing, duplicate, and reordered replacement indices befo
         }
       })
       assert.ok(blockingCodes(candidate).includes('unknown-segment'))
-      assert.equal(isCandidateEligible(candidate), false)
+      assert.equal(await isCandidateEligible(candidate), false)
       assert.deepEqual(candidate.bytes, fixture.bytes)
     }
 
@@ -216,12 +288,119 @@ test('blocks unknown, missing, duplicate, and reordered replacement indices befo
         }
       })
       assert.ok(blockingCodes(candidate).includes('unknown-segment'))
-      assert.equal(isCandidateEligible(candidate), false)
+      assert.equal(await isCandidateEligible(candidate), false)
     } finally {
       await disposeFixture(citation)
     }
   } finally {
     await disposeFixture(fixture)
+  }
+})
+
+test('blocks swapped replacement texts that only match elsewhere on the same page', async () => {
+  const fixture = await pageFixture('superscript-citation')
+  try {
+    assert.equal(fixture.segments.length, 2)
+    const response = responseFor(
+      fixture.segments,
+      (segment) => fixture.segments.find((other) => other.index !== segment.index).text
+    )
+    const candidate = await validatePageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response,
+      candidateBytes: fixture.bytes,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+
+    assert.ok(blockingCodes(candidate).includes('font-fit'))
+    assert.equal(await isCandidateEligible(candidate), false)
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('blocks a stale targeted region even when the expected text exists in another region', async () => {
+  const sourceFixture = await documentWithFixtureFont([420, 220])
+  sourceFixture.page.drawText('Target source', {
+    x: 42,
+    y: 150,
+    size: 18,
+    font: sourceFixture.font
+  })
+  sourceFixture.page.drawText('Desired output', {
+    x: 42,
+    y: 50,
+    size: 18,
+    font: sourceFixture.font
+  })
+  const sourceBytes = Uint8Array.from(await sourceFixture.doc.save())
+  const { source, sizes } = await loadSource(sourceBytes)
+  const [entry] = pagesFromSource(source, sizes, [0])
+  const segments = await extractPageSegments(entry)
+  try {
+    assert.equal(segments.length, 2)
+    const candidate = await validatePageCandidate({
+      pageId: 'same-text-elsewhere',
+      entry,
+      segments,
+      response: responseFor(segments, (segment) =>
+        segment.text === 'Target source' ? 'Desired output' : segment.text
+      ),
+      candidateBytes: sourceBytes,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+
+    assert.ok(blockingCodes(candidate).includes('font-fit'))
+    assert.equal(await isCandidateEligible(candidate), false)
+  } finally {
+    await source.pdf.destroy()
+  }
+})
+
+test('accepts a real multi-line reflow whose text moves within the original local lane', async () => {
+  const sourceFixture = await documentWithFixtureFont([420, 220])
+  sourceFixture.page.drawText('Short first line', {
+    x: 42,
+    y: 145,
+    size: 16,
+    font: sourceFixture.font
+  })
+  sourceFixture.page.drawText('Short second line', {
+    x: 42,
+    y: 120,
+    size: 16,
+    font: sourceFixture.font
+  })
+  const sourceBytes = Uint8Array.from(await sourceFixture.doc.save())
+  const { source, sizes } = await loadSource(sourceBytes)
+  const [entry] = pagesFromSource(source, sizes, [0])
+  const segments = await extractPageSegments(entry)
+  try {
+    assert.equal(segments.length, 2)
+    assert.equal(segments[0].block, segments[1].block)
+    const candidate = await buildPageCandidate({
+      pageId: 'real-multi-line-reflow',
+      entry,
+      segments,
+      response: responseFor(segments, (segment) =>
+        segment.index === segments[0].index ? 'Première ligne traduite' : 'seconde ligne'
+      )
+    })
+
+    assert.equal(await isCandidateEligible(candidate), true, JSON.stringify(candidate.issues))
+    assert.equal(blockingCodes(candidate).includes('font-fit'), false)
+  } finally {
+    await source.pdf.destroy()
   }
 })
 
@@ -246,10 +425,60 @@ test('blocks changed page boxes and rotations after reloading candidate bytes', 
         }
       })
       assert.ok(blockingCodes(candidate).includes('page-geometry'))
-      assert.equal(isCandidateEligible(candidate), false)
+      assert.equal(await isCandidateEligible(candidate), false)
     }
   } finally {
     await disposeFixture(fixture)
+  }
+})
+
+test('blocks every effective page box change even when the visible CropBox is unchanged', async () => {
+  const sourceFixture = await documentWithFixtureFont([400, 200])
+  sourceFixture.page.setMediaBox(0, 0, 400, 200)
+  sourceFixture.page.setCropBox(10, 10, 360, 160)
+  sourceFixture.page.setBleedBox(12, 12, 356, 156)
+  sourceFixture.page.setTrimBox(14, 14, 352, 152)
+  sourceFixture.page.setArtBox(16, 16, 348, 148)
+  sourceFixture.page.drawText('Stable geometry', {
+    x: 42,
+    y: 90,
+    size: 18,
+    font: sourceFixture.font
+  })
+  const sourceBytes = Uint8Array.from(await sourceFixture.doc.save())
+  const { source, sizes } = await loadSource(sourceBytes)
+  const [entry] = pagesFromSource(source, sizes, [0])
+  const segments = await extractPageSegments(entry)
+  const mutations = [
+    ['MediaBox', (page) => page.setMediaBox(0, 0, 420, 200)],
+    ['CropBox', (page) => page.setCropBox(11, 10, 360, 160)],
+    ['BleedBox', (page) => page.setBleedBox(13, 12, 356, 156)],
+    ['TrimBox', (page) => page.setTrimBox(15, 14, 352, 152)],
+    ['ArtBox', (page) => page.setArtBox(17, 16, 348, 148)]
+  ]
+  try {
+    for (const [name, mutate] of mutations) {
+      const candidateBytes = await mutatePdf(sourceBytes, (doc) => mutate(doc.getPage(0)))
+      const candidate = await validatePageCandidate({
+        pageId: `changed-${name}`,
+        entry,
+        segments,
+        response: responseFor(segments),
+        candidateBytes,
+        diagnostics: {
+          minimumScale: 1,
+          fallbackSegments: [],
+          unresolvedSegments: []
+        }
+      })
+      assert.ok(
+        blockingCodes(candidate).includes('page-geometry'),
+        `${name} must be a blocking geometry change`
+      )
+      assert.equal(await isCandidateEligible(candidate), false)
+    }
+  } finally {
+    await source.pdf.destroy()
   }
 })
 
@@ -287,7 +516,7 @@ test('blocks protected-token multiplicity and unreadable replacement output', as
 
     assert.ok(blockingCodes(candidate).includes('missing-token'))
     assert.ok(blockingCodes(candidate).includes('font-fit'))
-    assert.equal(isCandidateEligible(candidate), false)
+    assert.equal(await isCandidateEligible(candidate), false)
     await source.pdf.destroy()
   } finally {
     await disposeFixture(fixture)
@@ -319,7 +548,7 @@ test('blocks unresolved overflow diagnostics and accepts readable accent fallbac
       }
     })
     assert.ok(blockingCodes(overflow).includes('font-fit'))
-    assert.equal(isCandidateEligible(overflow), false)
+    assert.equal(await isCandidateEligible(overflow), false)
   } finally {
     await disposeFixture(fixture)
   }
@@ -359,7 +588,7 @@ test('blocks extracted replacement text whose glyphs render invisibly', async ()
     })
 
     assert.ok(blockingCodes(candidate).includes('font-fit'))
-    assert.equal(isCandidateEligible(candidate), false)
+    assert.equal(await isCandidateEligible(candidate), false)
   } finally {
     await disposeFixture(fixture)
   }
@@ -456,7 +685,7 @@ test('raster shadow warns for removed Form artwork and stays quiet for corrected
       corrected.issues.some((issue) => issue.code === 'possible-artwork-drift'),
       false
     )
-    assert.equal(isCandidateEligible(corrected), true)
+    assert.equal(await isCandidateEligible(corrected), true)
 
     const brokenCandidate = await validatePageCandidate({
       pageId: 'form-artwork-broken',
@@ -474,7 +703,7 @@ test('raster shadow warns for removed Form artwork and stays quiet for corrected
       brokenCandidate.issues.find((issue) => issue.code === 'possible-artwork-drift').severity,
       'warning'
     )
-    assert.equal(isCandidateEligible(brokenCandidate), true)
+    assert.equal(await isCandidateEligible(brokenCandidate), true)
     await correctedSource.source.pdf.destroy()
   } finally {
     await source.pdf.destroy()
@@ -503,7 +732,7 @@ test('preserves source colour artwork, citations, multi-run output, and second-p
           return segment.text.replace('Texte', 'Contenu')
         })
       })
-      assert.equal(isCandidateEligible(first), true, `${name} first pass`)
+      assert.equal(await isCandidateEligible(first), true, `${name} first pass`)
       assert.equal(
         first.issues.some((issue) => issue.code === 'possible-artwork-drift'),
         false,
@@ -538,7 +767,7 @@ test('preserves source colour artwork, citations, multi-run output, and second-p
           segments,
           response: responseFor(segments, (segment) => segment.text.replace('Contenu', 'Version'))
         })
-        assert.equal(isCandidateEligible(second), true)
+        assert.equal(await isCandidateEligible(second), true)
         await loaded.source.pdf.destroy()
       }
     } finally {

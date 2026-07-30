@@ -10,7 +10,11 @@ import {
 import type { TranslatedPageResponse } from './provider'
 import { sha256 } from './hash'
 import { comparePageArtwork } from './qa-artwork'
-import { unreadableReplacementGlyphs, validateCandidateGeometry } from './qa-geometry'
+import {
+  readEffectivePageGeometry,
+  unreadableReplacementGlyphs,
+  validateCandidateGeometry
+} from './qa-geometry'
 import type { TranslationGuarantees, TranslationIssue } from './types'
 
 export interface CandidateResult {
@@ -37,6 +41,8 @@ export interface CandidateBuildInput {
   response: TranslatedPageResponse
   options?: RewriteOptions
 }
+
+const issuedCandidates = new WeakSet<CandidateResult>()
 
 const blockingIssue = (
   pageId: string,
@@ -87,26 +93,54 @@ async function resultFor(
 ): Promise<CandidateResult> {
   const owned = Uint8Array.from(bytes)
   const hash = await sha256(owned)
-  return {
+  const guarantees = Object.freeze(guaranteesFor(issues)) as TranslationGuarantees
+  const frozenIssues = Object.freeze(
+    issues.map((issue) => Object.freeze({ ...issue }))
+  ) as unknown as TranslationIssue[]
+  const result = {
     pageId,
-    bytes: Uint8Array.from(owned),
     hash,
-    guarantees: guaranteesFor(issues),
-    issues: issues.map((issue) => ({ ...issue }))
+    guarantees,
+    issues: frozenIssues
+  } as CandidateResult
+  Object.defineProperty(result, 'bytes', {
+    enumerable: true,
+    get: () => Uint8Array.from(owned)
+  })
+  issuedCandidates.add(result)
+  return Object.freeze(result)
+}
+
+/**
+ * Task 7 must call this on the persisted blob it reloads immediately before apply. Candidate
+ * creation deliberately performs no persistence or apply operation itself.
+ */
+export async function candidateBlobMatchesHash(
+  bytes: Uint8Array,
+  expectedHash: string
+): Promise<boolean> {
+  try {
+    return (await sha256(Uint8Array.from(bytes))) === expectedHash
+  } catch {
+    return false
   }
 }
 
-export function isCandidateEligible(
-  candidate: Pick<CandidateResult, 'guarantees' | 'issues'>
-): boolean {
-  return (
-    candidate.guarantees.pdfStructure === 'passed' &&
-    !candidate.issues.some(({ severity }) => severity === 'blocking')
-  )
+export async function candidateBytesMatchHash(candidate: CandidateResult): Promise<boolean> {
+  return candidateBlobMatchesHash(candidate.bytes, candidate.hash)
 }
 
-export async function candidateBytesMatchHash(candidate: CandidateResult): Promise<boolean> {
-  return (await sha256(Uint8Array.from(candidate.bytes))) === candidate.hash
+export async function isCandidateEligible(candidate: CandidateResult): Promise<boolean> {
+  try {
+    return (
+      issuedCandidates.has(candidate) &&
+      candidate.guarantees.pdfStructure === 'passed' &&
+      !candidate.issues.some(({ severity }) => severity === 'blocking') &&
+      (await candidateBytesMatchHash(candidate))
+    )
+  } catch {
+    return false
+  }
 }
 
 export async function validatePageCandidate(
@@ -138,16 +172,19 @@ export async function validatePageCandidate(
     }
     const [candidateEntry] = pagesFromSource(candidateSource.source, candidateSource.sizes, [0])
     const candidateSegments = await extractPageSegments(candidateEntry)
-    const sourcePage = await input.entry.source.pdf.getPage(input.entry.pageIndex + 1)
     const candidatePage = await candidateSource.source.pdf.getPage(1)
+    const [sourceGeometry, candidateGeometry] = await Promise.all([
+      readEffectivePageGeometry(input.entry.source.bytes, input.entry.pageIndex),
+      readEffectivePageGeometry(ownedBytes, 0)
+    ])
     issues.push(
       ...validateCandidateGeometry({
         pageId: input.pageId,
-        sourcePage,
-        candidatePage,
+        sourceGeometry,
+        candidateGeometry,
         sourceSegments: input.segments,
         candidateSegments,
-        replacementTexts: input.response.replacements.map(({ text }) => text)
+        replacements: input.response.replacements
       })
     )
 
