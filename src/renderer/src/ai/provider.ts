@@ -1,7 +1,8 @@
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createGoogleGenerativeAI } from '@ai-sdk/google'
 import { createOpenAI } from '@ai-sdk/openai'
-import type { LanguageModel } from 'ai'
+import { generateObject, type LanguageModel } from 'ai'
+import { z } from 'zod'
 import { createMockModel } from './mock-model'
 
 export type AiProvider = 'anthropic' | 'openai' | 'google' | 'mock'
@@ -12,6 +13,13 @@ export interface AiConfig {
   apiKey: string
   baseURL: string
   ready: boolean
+}
+
+export interface AiObjectGenerationInput<SCHEMA extends z.ZodType> {
+  model: LanguageModel
+  schema: SCHEMA
+  prompt: string
+  abortSignal: AbortSignal
 }
 
 export const PROVIDER_KEY_VARS: Record<Exclude<AiProvider, 'mock'>, string> = {
@@ -67,4 +75,19 @@ export function createAiModel(config: AiConfig): LanguageModel {
     apiKey: config.apiKey,
     headers: { 'anthropic-dangerous-direct-browser-access': 'true' }
   })(config.model)
+}
+
+export async function generateAiObject<SCHEMA extends z.ZodType>(
+  input: AiObjectGenerationInput<SCHEMA>
+): Promise<z.output<SCHEMA>> {
+  const result = await generateObject({
+    model: input.model,
+    schema: input.schema,
+    prompt: input.prompt,
+    abortSignal: input.abortSignal,
+    maxRetries: 0,
+    temperature: 0
+  })
+
+  return input.schema.parse(result.object)
 }
