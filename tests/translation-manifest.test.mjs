@@ -88,3 +88,12 @@ test('SHA-256 uses canonical request JSON regardless of object key order', async
     'faa03d874132de0bec5f2bd98ab52d000a96f9557135deffb97e530a5f40803e'
   )
 })
+
+test('canonical request JSON orders locale-sensitive keys by code unit', () => {
+  const first = { z: 'last', ä: 'umlaut' }
+  const sameRequest = { ä: 'umlaut', z: 'last' }
+  const expected = '{"z":"last","ä":"umlaut"}'
+
+  assert.equal(canonicalizeJson(first), expected)
+  assert.equal(canonicalizeJson(sameRequest), expected)
+})
