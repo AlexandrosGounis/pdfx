@@ -107,6 +107,13 @@ interface CanonicalPageRequest {
   }
 }
 
+interface InFlightTranslation {
+  controller: AbortController
+  promise: Promise<TranslatedPageResponse>
+  settled: boolean
+  waiters: number
+}
+
 class Semaphore {
   private active = 0
   private readonly waiting: Array<{
@@ -250,7 +257,11 @@ function decodeCanonicalResponse(bytes: Uint8Array): unknown {
     })
   }
 
-  if (canonicalizeJson(parsed) !== source) {
+  const canonicalBytes = new TextEncoder().encode(canonicalizeJson(parsed))
+  if (
+    canonicalBytes.length !== bytes.length ||
+    canonicalBytes.some((byte, index) => byte !== bytes[index])
+  ) {
     throw new TranslationResponseValidationError(
       'Cached translation response is not canonically serialized'
     )
@@ -275,13 +286,168 @@ const defaultGenerateObject: TranslationObjectGenerator = async (input) =>
     abortSignal: input.abortSignal
   })
 
+async function readCachedTranslation(
+  cache: TranslationResponseCache,
+  requestHash: string,
+  expectedIndexes: readonly number[]
+): Promise<TranslatedPageResponse | null> {
+  const cached = await cache.read(requestHash)
+  if (!cached) return null
+
+  if (cached.requestHash !== requestHash) {
+    throw new TranslationResponseValidationError('Cached request hash does not match request')
+  }
+  const actualResponseHash = await sha256(cached.bytes)
+  if (actualResponseHash !== cached.responseHash) {
+    throw new TranslationResponseValidationError(
+      'Cached response hash does not attest cached bytes'
+    )
+  }
+  const object = validateStructuredResponse(decodeCanonicalResponse(cached.bytes), expectedIndexes)
+  return {
+    requestHash,
+    responseHash: cached.responseHash,
+    replacements: object.replacements
+  }
+}
+
+function waitForPromiseWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const finish = (callback: (value: T) => void, value: T): void => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', onAbort)
+      callback(value)
+    }
+    const fail = (error: unknown): void => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', onAbort)
+      reject(error)
+    }
+    const onAbort = (): void => fail(signal.reason)
+
+    promise.then(
+      (value) => finish(resolve, value),
+      (error) => fail(error)
+    )
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function waitForSharedTranslation(
+  entry: InFlightTranslation,
+  signal: AbortSignal
+): Promise<TranslatedPageResponse> {
+  signal.throwIfAborted()
+  entry.waiters++
+
+  return new Promise<TranslatedPageResponse>((resolve, reject) => {
+    let settled = false
+    const detach = (): void => {
+      signal.removeEventListener('abort', onAbort)
+      entry.waiters--
+      if (entry.waiters === 0 && !entry.settled) {
+        entry.controller.abort()
+      }
+    }
+    const succeed = (response: TranslatedPageResponse): void => {
+      if (settled) return
+      settled = true
+      detach()
+      resolve(response)
+    }
+    const fail = (error: unknown): void => {
+      if (settled) return
+      settled = true
+      detach()
+      reject(error)
+    }
+    const onAbort = (): void => fail(signal.reason)
+
+    signal.addEventListener('abort', onAbort, { once: true })
+    entry.promise.then(succeed, fail)
+  })
+}
+
 export function createPageTranslator(
   options: CreatePageTranslatorOptions
 ): TranslationJobPageTranslator {
   const controller = new AbortController()
   const semaphore = new Semaphore(2)
+  const inFlight = new Map<string, InFlightTranslation>()
   const generateObject = options.generateObject ?? defaultGenerateObject
   const sleep = options.sleep ?? defaultSleep
+
+  async function translateUncached(
+    requestHash: string,
+    prompt: string,
+    expectedIndexes: readonly number[],
+    signal: AbortSignal
+  ): Promise<TranslatedPageResponse> {
+    const release = await semaphore.acquire(signal)
+    try {
+      signal.throwIfAborted()
+      const cached = await readCachedTranslation(options.cache, requestHash, expectedIndexes)
+      if (cached) return cached
+
+      signal.throwIfAborted()
+      const object = await retryProviderCall(
+        async () => {
+          const generated = await waitForPromiseWithSignal(
+            generateObject({
+              model: options.model,
+              schema: structuredPageSchema,
+              prompt,
+              abortSignal: signal
+            }),
+            signal
+          )
+          return validateStructuredResponse(generated, expectedIndexes)
+        },
+        { signal, sleep }
+      )
+      signal.throwIfAborted()
+      const bytes = new TextEncoder().encode(canonicalizeJson(object))
+      const responseHash = await sha256(bytes)
+      await options.cache.write(requestHash, responseHash, bytes)
+      return {
+        requestHash,
+        responseHash,
+        replacements: object.replacements
+      }
+    } finally {
+      release()
+    }
+  }
+
+  function createInFlightTranslation(
+    requestHash: string,
+    prompt: string,
+    expectedIndexes: readonly number[]
+  ): InFlightTranslation {
+    const operationController = new AbortController()
+    const operationSignal = combinedSignal(controller.signal, operationController.signal)
+    let entry: InFlightTranslation
+    const promise = Promise.resolve()
+      .then(() => translateUncached(requestHash, prompt, expectedIndexes, operationSignal))
+      .finally(() => {
+        entry.settled = true
+        if (inFlight.get(requestHash) === entry) {
+          inFlight.delete(requestHash)
+        }
+      })
+    entry = {
+      controller: operationController,
+      promise,
+      settled: false,
+      waiters: 0
+    }
+    inFlight.set(requestHash, entry)
+    return entry
+  }
 
   return {
     signal: controller.signal,
@@ -296,57 +462,18 @@ export function createPageTranslator(
       const prompt = canonicalPageRequest(plan, pageId)
       const expectedIndexes = expectedReplacementIndexes(plan, pageId)
       const requestHash = await sha256(prompt)
-      const cached = await options.cache.read(requestHash)
+      const cached = await readCachedTranslation(options.cache, requestHash, expectedIndexes)
+      if (cached) return cached
 
-      if (cached) {
-        if (cached.requestHash !== requestHash) {
-          throw new TranslationResponseValidationError('Cached request hash does not match request')
-        }
-        const actualResponseHash = await sha256(cached.bytes)
-        if (actualResponseHash !== cached.responseHash) {
-          throw new TranslationResponseValidationError(
-            'Cached response hash does not attest cached bytes'
-          )
-        }
-        const object = validateStructuredResponse(
-          decodeCanonicalResponse(cached.bytes),
-          expectedIndexes
-        )
-        return {
-          requestHash,
-          responseHash: cached.responseHash,
-          replacements: object.replacements
-        }
+      controller.signal.throwIfAborted()
+      signal.throwIfAborted()
+      let entry = inFlight.get(requestHash)
+      if (entry?.controller.signal.aborted) {
+        if (inFlight.get(requestHash) === entry) inFlight.delete(requestHash)
+        entry = undefined
       }
-
-      const providerSignal = combinedSignal(controller.signal, signal)
-      providerSignal.throwIfAborted()
-      const release = await semaphore.acquire(providerSignal)
-      try {
-        providerSignal.throwIfAborted()
-        const object = await retryProviderCall(
-          async () => {
-            const generated = await generateObject({
-              model: options.model,
-              schema: structuredPageSchema,
-              prompt,
-              abortSignal: providerSignal
-            })
-            return validateStructuredResponse(generated, expectedIndexes)
-          },
-          { signal: providerSignal, sleep }
-        )
-        const bytes = new TextEncoder().encode(canonicalizeJson(object))
-        const responseHash = await sha256(bytes)
-        await options.cache.write(requestHash, responseHash, bytes)
-        return {
-          requestHash,
-          responseHash,
-          replacements: object.replacements
-        }
-      } finally {
-        release()
-      }
+      entry ??= createInFlightTranslation(requestHash, prompt, expectedIndexes)
+      return waitForSharedTranslation(entry, signal)
     }
   }
 }

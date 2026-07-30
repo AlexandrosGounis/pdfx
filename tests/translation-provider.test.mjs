@@ -69,6 +69,13 @@ function hashBytes(bytes) {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
+function withUtf8Bom(bytes) {
+  const prefixed = new Uint8Array(bytes.length + 3)
+  prefixed.set([0xef, 0xbb, 0xbf])
+  prefixed.set(bytes, 3)
+  return prefixed
+}
+
 async function waitUntil(predicate) {
   for (let attempt = 0; attempt < 50; attempt++) {
     if (predicate()) return
@@ -388,6 +395,33 @@ test('a corrupt cache hit fails closed without falling through to the provider',
   }
 })
 
+test('a cache hit with a UTF-8 BOM is rejected even when its hash attests those bytes', async () => {
+  const cache = memoryCache()
+  const seeded = translator({ cache }).instance
+  const response = await seeded.translatePage(plan(), 'page-1', seeded.signal)
+  const cached = cache.entries.get(response.requestHash)
+  const bytes = withUtf8Bom(cached.bytes)
+  cache.entries.set(response.requestHash, {
+    ...cached,
+    responseHash: hashBytes(bytes),
+    bytes
+  })
+  let providerCalls = 0
+  const resumed = translator({
+    cache,
+    generateObject: async () => {
+      providerCalls++
+      return { replacements: [] }
+    }
+  }).instance
+
+  await assert.rejects(
+    resumed.translatePage(plan(), 'page-1', resumed.signal),
+    TranslationResponseValidationError
+  )
+  assert.equal(providerCalls, 0)
+})
+
 test('only a complete validated canonical response is persisted once after retries', async () => {
   const cache = memoryCache()
   let attempts = 0
@@ -414,6 +448,174 @@ test('only a complete validated canonical response is persisted once after retri
     new TextDecoder().decode(cache.writes[0].bytes),
     '{"replacements":[{"segment":2,"text":"Dose RX-7 à 0,03 %."},{"segment":7,"text":"Conserver Acme."}]}'
   )
+})
+
+test('simultaneous identical requests share one generation and one cache write', async () => {
+  const cache = memoryCache()
+  let providerCalls = 0
+  let releaseProvider
+  const providerGate = new Promise((resolve) => {
+    releaseProvider = resolve
+  })
+  const { instance } = translator({
+    cache,
+    generateObject: async () => {
+      providerCalls++
+      await providerGate
+      return {
+        replacements: [
+          { segment: 2, text: 'Dose RX-7 à 0,03 %.' },
+          { segment: 7, text: 'Conserver Acme.' }
+        ]
+      }
+    }
+  })
+
+  const first = instance.translatePage(plan(), 'page-1', new AbortController().signal)
+  const second = instance.translatePage(plan(), 'page-1', new AbortController().signal)
+  await waitUntil(() => providerCalls >= 1)
+  await new Promise((resolve) => setImmediate(resolve))
+  const callsBeforeRelease = providerCalls
+  releaseProvider()
+  const responses = await Promise.all([first, second])
+
+  assert.equal(callsBeforeRelease, 1)
+  assert.equal(providerCalls, 1)
+  assert.equal(cache.writes.length, 1)
+  assert.deepEqual(responses[0], responses[1])
+})
+
+test('aborting one joined caller cancels only that wait while the shared request completes', async () => {
+  const cache = memoryCache()
+  let providerCalls = 0
+  let releaseProvider
+  const providerGate = new Promise((resolve) => {
+    releaseProvider = resolve
+  })
+  const { instance } = translator({
+    cache,
+    generateObject: async () => {
+      providerCalls++
+      await providerGate
+      return {
+        replacements: [
+          { segment: 2, text: 'Dose RX-7 à 0,03 %.' },
+          { segment: 7, text: 'Conserver Acme.' }
+        ]
+      }
+    }
+  })
+  const survivorController = new AbortController()
+  const joinerController = new AbortController()
+  const survivor = instance.translatePage(plan(), 'page-1', survivorController.signal)
+  await waitUntil(() => providerCalls >= 1)
+  const joiner = instance.translatePage(plan(), 'page-1', joinerController.signal)
+  const joinerRejection = assert.rejects(joiner, (error) => error?.name === 'AbortError')
+  await new Promise((resolve) => setImmediate(resolve))
+
+  joinerController.abort()
+  await new Promise((resolve) => setImmediate(resolve))
+  releaseProvider()
+
+  await joinerRejection
+  const response = await survivor
+  assert.equal(providerCalls, 1)
+  assert.equal(cache.writes.length, 1)
+  assert.deepEqual(response.replacements, [
+    { segment: 2, text: 'Dose RX-7 à 0,03 %.' },
+    { segment: 7, text: 'Conserver Acme.' }
+  ])
+})
+
+test('a failed shared request is removed so a later call can retry successfully', async () => {
+  const cache = memoryCache()
+  let providerCalls = 0
+  let shouldFail = true
+  let releaseFailure
+  const failureGate = new Promise((resolve) => {
+    releaseFailure = resolve
+  })
+  const { instance } = translator({
+    cache,
+    generateObject: async () => {
+      providerCalls++
+      if (shouldFail) {
+        await failureGate
+        throw new Error('provider failed')
+      }
+      return {
+        replacements: [
+          { segment: 2, text: 'Dose RX-7 à 0,03 %.' },
+          { segment: 7, text: 'Conserver Acme.' }
+        ]
+      }
+    }
+  })
+
+  const first = instance.translatePage(plan(), 'page-1', new AbortController().signal)
+  const second = instance.translatePage(plan(), 'page-1', new AbortController().signal)
+  await waitUntil(() => providerCalls >= 1)
+  await new Promise((resolve) => setImmediate(resolve))
+  releaseFailure()
+  const failed = await Promise.allSettled([first, second])
+
+  assert.deepEqual(
+    failed.map(({ status }) => status),
+    ['rejected', 'rejected']
+  )
+  assert.equal(providerCalls, 1)
+  shouldFail = false
+
+  const recovered = await instance.translatePage(plan(), 'page-1', new AbortController().signal)
+  assert.equal(providerCalls, 2)
+  assert.equal(cache.writes.length, 1)
+  assert.equal(recovered.replacements.length, 2)
+})
+
+test('when every caller abandons a shared request its permit and in-flight entry are released', async () => {
+  const cache = memoryCache()
+  let providerCalls = 0
+  let blockProvider = true
+  const { instance } = translator({
+    cache,
+    generateObject: async ({ abortSignal }) => {
+      providerCalls++
+      if (blockProvider) {
+        await new Promise((_, reject) => {
+          const rejectAbort = () => reject(abortSignal.reason)
+          if (abortSignal.aborted) rejectAbort()
+          else abortSignal.addEventListener('abort', rejectAbort, { once: true })
+        })
+      }
+      return {
+        replacements: [
+          { segment: 2, text: 'Dose RX-7 à 0,03 %.' },
+          { segment: 7, text: 'Conserver Acme.' }
+        ]
+      }
+    }
+  })
+  const firstController = new AbortController()
+  const secondController = new AbortController()
+  const first = instance.translatePage(plan(), 'page-1', firstController.signal)
+  const second = instance.translatePage(plan(), 'page-1', secondController.signal)
+  const abandoned = Promise.allSettled([first, second])
+  await waitUntil(() => providerCalls >= 1)
+  await new Promise((resolve) => setImmediate(resolve))
+
+  firstController.abort()
+  secondController.abort()
+  const abandonedResults = await abandoned
+  assert.deepEqual(
+    abandonedResults.map(({ status }) => status),
+    ['rejected', 'rejected']
+  )
+
+  blockProvider = false
+  const recovered = await instance.translatePage(plan(), 'page-1', new AbortController().signal)
+  assert.equal(providerCalls, 2)
+  assert.equal(cache.writes.length, 1)
+  assert.equal(recovered.replacements.length, 2)
 })
 
 test('each translator permits at most two provider page calls in flight', async () => {
@@ -478,6 +680,41 @@ test('job abort removes queued page calls before they can reach the provider', a
   assert.equal(providerCalls, 2)
   for (const release of releases) release()
   await Promise.allSettled(running.slice(0, 2))
+})
+
+test('job abort cancels one coalesced provider operation for every joined caller', async () => {
+  const cache = memoryCache()
+  let providerCalls = 0
+  const { instance } = translator({
+    cache,
+    generateObject: async ({ abortSignal }) => {
+      providerCalls++
+      await new Promise((_, reject) => {
+        const rejectAbort = () => reject(abortSignal.reason)
+        if (abortSignal.aborted) rejectAbort()
+        else abortSignal.addEventListener('abort', rejectAbort, { once: true })
+      })
+      return { replacements: [] }
+    }
+  })
+  const first = instance.translatePage(plan(), 'page-1', new AbortController().signal)
+  const second = instance.translatePage(plan(), 'page-1', new AbortController().signal)
+  const outcomes = Promise.allSettled([first, second])
+  await waitUntil(() => providerCalls >= 1)
+  await new Promise((resolve) => setImmediate(resolve))
+
+  instance.abort()
+  const settled = await outcomes
+
+  assert.equal(providerCalls, 1)
+  assert.equal(cache.writes.length, 0)
+  assert.deepEqual(
+    settled.map(({ status, reason }) => [status, reason?.name]),
+    [
+      ['rejected', 'AbortError'],
+      ['rejected', 'AbortError']
+    ]
+  )
 })
 
 test('job abort prevents new provider calls while complete cache hits remain readable', async () => {
