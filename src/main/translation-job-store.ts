@@ -188,6 +188,24 @@ export function createTranslationJobStore(
   root: string,
   now: () => Date = () => new Date()
 ): TranslationJobStore {
+  const jobQueues = new Map<string, Promise<void>>()
+
+  function serialize<T>(jobId: string, operation: () => Promise<T>): Promise<T> {
+    const validatedJobId = assertIdentifier(jobId, 'job identifier')
+    const previous = jobQueues.get(validatedJobId) ?? Promise.resolve()
+    const result = previous.catch(() => undefined).then(operation)
+    const tail = result.then(
+      () => undefined,
+      () => undefined
+    )
+    jobQueues.set(validatedJobId, tail)
+    return result.finally(() => {
+      if (jobQueues.get(validatedJobId) === tail) {
+        jobQueues.delete(validatedJobId)
+      }
+    })
+  }
+
   async function ensurePrivateDirectory(directory: string): Promise<void> {
     await mkdir(directory, { recursive: true, mode: 0o700 })
     await chmod(directory, 0o700)
@@ -242,7 +260,7 @@ export function createTranslationJobStore(
     )
   }
 
-  async function readManifest(jobId: string): Promise<TranslationJobManifest | null> {
+  async function readManifestFile(jobId: string): Promise<TranslationJobManifest | null> {
     let bytes
     try {
       bytes = await readFile(manifestPath(jobId))
@@ -260,25 +278,129 @@ export function createTranslationJobStore(
     return parsed
   }
 
-  async function deleteJob(jobId: string): Promise<void> {
+  async function deleteJobFiles(jobId: string): Promise<void> {
     await rm(jobDirectory(jobId), { recursive: true, force: true })
+  }
+
+  function isExpired(manifest: TranslationJobManifest, currentTime: Date): boolean {
+    return currentTime.getTime() >= Date.parse(manifest.createdAt) + ONE_DAY_MS
+  }
+
+  function hasInvalidRetention(manifest: TranslationJobManifest, currentTime: Date): boolean {
+    return (
+      Date.parse(manifest.createdAt) > currentTime.getTime() ||
+      Date.parse(manifest.expiresAt) !== Date.parse(manifest.createdAt) + ONE_DAY_MS
+    )
+  }
+
+  function assertInitialRetention(manifest: TranslationJobManifest, currentTime: Date): void {
+    const createdAt = Date.parse(manifest.createdAt)
+    if (createdAt > currentTime.getTime()) {
+      throw new Error('translation job creation date cannot be in the future')
+    }
+    if (Date.parse(manifest.expiresAt) !== createdAt + ONE_DAY_MS) {
+      throw new Error('translation job retention deadline must be exactly 24 hours')
+    }
+    if (isExpired(manifest, currentTime)) {
+      throw new Error('translation job has expired')
+    }
+  }
+
+  function assertImmutableIdentity(
+    existing: TranslationJobManifest,
+    replacement: TranslationJobManifest
+  ): void {
+    if (
+      replacement.jobId !== existing.jobId ||
+      replacement.createdAt !== existing.createdAt ||
+      replacement.expiresAt !== existing.expiresAt ||
+      replacement.sourceHash !== existing.sourceHash
+    ) {
+      throw new Error('immutable translation job identity cannot be changed')
+    }
+  }
+
+  async function readManifestLocked(jobId: string): Promise<TranslationJobManifest | null> {
+    const manifest = await readManifestFile(jobId)
+    if (!manifest) return null
+    const currentTime = now()
+    if (
+      hasInvalidRetention(manifest, currentTime) ||
+      isExpired(manifest, currentTime) ||
+      manifest.exportHash
+    ) {
+      await deleteJobFiles(jobId)
+      return null
+    }
+    if (TERMINAL_STATES.has(manifest.state)) {
+      await removeArtifacts(jobId)
+    }
+    return manifest
+  }
+
+  async function readArtifactFile(
+    jobId: string,
+    hash: string,
+    kind: TranslationArtifactKind
+  ): Promise<Uint8Array | null> {
+    let bytes
+    try {
+      bytes = await readFile(artifactPath(jobId, hash, kind))
+    } catch (error) {
+      if (isMissingFile(error)) return null
+      throw error
+    }
+    return Uint8Array.from(bytes)
+  }
+
+  async function readManifest(jobId: string): Promise<TranslationJobManifest | null> {
+    return serialize(jobId, () => readManifestLocked(jobId))
   }
 
   async function writeManifest(manifest: TranslationJobManifest): Promise<void> {
     assertManifest(manifest)
-    await ensureRoot()
-    await ensurePrivateDirectory(jobDirectory(manifest.jobId))
-    await atomicWrite(
-      manifestPath(manifest.jobId),
-      new TextEncoder().encode(JSON.stringify(manifest))
-    )
+    return serialize(manifest.jobId, async () => {
+      await ensureRoot()
+      const currentTime = now()
+      const existing = await readManifestFile(manifest.jobId)
+      if (existing) {
+        assertImmutableIdentity(existing, manifest)
+        if (hasInvalidRetention(existing, currentTime)) {
+          await deleteJobFiles(manifest.jobId)
+          throw new Error('translation job has invalid retention metadata')
+        }
+        if (isExpired(existing, currentTime)) {
+          await deleteJobFiles(manifest.jobId)
+          throw new Error('translation job has expired')
+        }
+        if (
+          TERMINAL_STATES.has(existing.state) &&
+          (existing.state !== 'applied' ||
+            manifest.state !== 'applied' ||
+            existing.exportHash !== undefined ||
+            manifest.exportHash === undefined)
+        ) {
+          throw new Error('terminal translation job cannot be changed')
+        }
+      } else {
+        assertInitialRetention(manifest, currentTime)
+      }
 
-    if (TERMINAL_STATES.has(manifest.state)) {
-      await removeArtifacts(manifest.jobId)
-    }
-    if (manifest.exportHash) {
-      await deleteJob(manifest.jobId)
-    }
+      await ensurePrivateDirectory(jobDirectory(manifest.jobId))
+      if (TERMINAL_STATES.has(manifest.state)) {
+        // The per-job queue blocks new artifact writes. Delete sensitive artifacts
+        // before publishing the terminal manifest so a crash can leave an active
+        // manifest with missing staging, never a terminal manifest with staging.
+        await removeArtifacts(manifest.jobId)
+      }
+      await atomicWrite(
+        manifestPath(manifest.jobId),
+        new TextEncoder().encode(JSON.stringify(manifest))
+      )
+      if (manifest.exportHash) {
+        await deleteJobFiles(manifest.jobId)
+      }
+    })
   }
 
   async function writeArtifact(
@@ -290,14 +412,21 @@ export function createTranslationJobStore(
     if (!(bytes instanceof Uint8Array)) {
       throw new Error('invalid translation artifact payload')
     }
+    assertIdentifier(hash, 'artifact hash')
     assertArtifactKind(kind)
-    await ensureRoot()
-    await ensurePrivateDirectory(jobDirectory(jobId))
-    const manifest = await readManifest(jobId)
-    if (!manifest || TERMINAL_STATES.has(manifest.state) || manifest.exportHash) {
-      throw new Error('translation job is not accepting artifacts')
-    }
-    await atomicWrite(artifactPath(jobId, hash, kind), bytes)
+    return serialize(jobId, async () => {
+      await ensureRoot()
+      const manifest = await readManifestFile(jobId)
+      if (!manifest || TERMINAL_STATES.has(manifest.state) || manifest.exportHash) {
+        throw new Error('translation job is not accepting artifacts')
+      }
+      const currentTime = now()
+      if (hasInvalidRetention(manifest, currentTime) || isExpired(manifest, currentTime)) {
+        await deleteJobFiles(jobId)
+        throw new Error('translation job has expired')
+      }
+      await atomicWrite(artifactPath(jobId, hash, kind), bytes)
+    })
   }
 
   async function readArtifact(
@@ -305,14 +434,17 @@ export function createTranslationJobStore(
     hash: string,
     kind: TranslationArtifactKind = 'candidate.pdf'
   ): Promise<Uint8Array | null> {
-    let bytes
-    try {
-      bytes = await readFile(artifactPath(jobId, hash, kind))
-    } catch (error) {
-      if (isMissingFile(error)) return null
-      throw error
-    }
-    return Uint8Array.from(bytes)
+    assertIdentifier(hash, 'artifact hash')
+    assertArtifactKind(kind)
+    return serialize(jobId, async () => {
+      const manifest = await readManifestLocked(jobId)
+      if (!manifest || TERMINAL_STATES.has(manifest.state)) return null
+      return readArtifactFile(jobId, hash, kind)
+    })
+  }
+
+  async function deleteJob(jobId: string): Promise<void> {
+    return serialize(jobId, () => deleteJobFiles(jobId))
   }
 
   async function jobIds(): Promise<string[]> {
@@ -326,30 +458,38 @@ export function createTranslationJobStore(
 
   async function purgeExpired(): Promise<void> {
     for (const jobId of await jobIds()) {
-      let manifest
-      try {
-        manifest = await readManifest(jobId)
-      } catch {
-        await deleteJob(jobId)
-        continue
-      }
-      if (!manifest) {
-        await deleteJob(jobId)
-        continue
-      }
+      await serialize(jobId, async () => {
+        let manifest
+        try {
+          manifest = await readManifestFile(jobId)
+        } catch {
+          await deleteJobFiles(jobId)
+          return
+        }
+        if (!manifest) {
+          await deleteJobFiles(jobId)
+          return
+        }
 
-      const expiresAt = Date.parse(manifest.createdAt) + ONE_DAY_MS
-      if (now().getTime() >= expiresAt || manifest.exportHash) {
-        await deleteJob(jobId)
-      } else if (TERMINAL_STATES.has(manifest.state)) {
-        await removeArtifacts(jobId)
-      }
+        const currentTime = now()
+        if (
+          hasInvalidRetention(manifest, currentTime) ||
+          isExpired(manifest, currentTime) ||
+          manifest.exportHash
+        ) {
+          await deleteJobFiles(jobId)
+        } else if (TERMINAL_STATES.has(manifest.state)) {
+          await removeArtifacts(jobId)
+        }
+      })
     }
   }
 
   async function listRecoverable(): Promise<TranslationJobManifest[]> {
     await purgeExpired()
-    const manifests = await Promise.all((await jobIds()).map((jobId) => readManifest(jobId)))
+    const manifests = await Promise.all(
+      (await jobIds()).map((jobId) => serialize(jobId, () => readManifestLocked(jobId)))
+    )
     return manifests
       .filter(
         (manifest): manifest is TranslationJobManifest =>
