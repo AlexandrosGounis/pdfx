@@ -1,16 +1,63 @@
-import { ipcMain, dialog, clipboard } from 'electron'
-import { basename, isAbsolute } from 'path'
+import { ipcMain, dialog, clipboard, app } from 'electron'
+import { basename, isAbsolute, join } from 'path'
 import { existsSync } from 'fs'
 import { writeFile } from 'fs/promises'
 import { markupToPdf } from './markup'
 import { OpenedFile, IMPORTABLE, readFiles, expandDropPaths } from './file-intake'
 import { clipboardFilePaths } from './clipboard'
 import { readResource } from './resource'
+import { createTranslationJobStore, type TranslationArtifactKind } from './translation-job-store'
 import { getMainWindow, setRendererReady, sendOpenPaths } from './window'
+import type { TranslationJobManifest } from '../renderer/src/translation/types'
 
 const MAX_WRITE_BYTES = 1024 * 1024 * 1024 // 1 GiB cap on a single IPC write
 
 export function registerIpc(getPending: () => string[], clearPending: () => void): void {
+  const translationJobs = createTranslationJobStore(
+    join(app.getPath('userData'), 'translation-jobs')
+  )
+  void translationJobs.purgeExpired().catch((error: unknown) => {
+    console.error('Failed to purge expired translation jobs', error)
+  })
+
+  ipcMain.handle(
+    'translation-job:write-manifest',
+    (_event, manifest: TranslationJobManifest): Promise<void> =>
+      translationJobs.writeManifest(manifest)
+  )
+  ipcMain.handle(
+    'translation-job:read-manifest',
+    (_event, jobId: string): Promise<TranslationJobManifest | null> =>
+      translationJobs.readManifest(jobId)
+  )
+  ipcMain.handle(
+    'translation-job:write-artifact',
+    (
+      _event,
+      jobId: string,
+      hash: string,
+      kind: TranslationArtifactKind,
+      bytes: Uint8Array
+    ): Promise<void> => translationJobs.writeArtifact(jobId, hash, bytes, kind)
+  )
+  ipcMain.handle(
+    'translation-job:read-artifact',
+    (
+      _event,
+      jobId: string,
+      hash: string,
+      kind: TranslationArtifactKind
+    ): Promise<Uint8Array | null> => translationJobs.readArtifact(jobId, hash, kind)
+  )
+  ipcMain.handle(
+    'translation-job:list-recoverable',
+    (): Promise<TranslationJobManifest[]> => translationJobs.listRecoverable()
+  )
+  ipcMain.handle(
+    'translation-job:delete',
+    (_event, jobId: string): Promise<void> => translationJobs.delete(jobId)
+  )
+
   ipcMain.handle('pdfx:renderer-ready', async () => {
     setRendererReady(true)
     const paths = getPending()

@@ -1,0 +1,370 @@
+import { randomUUID } from 'node:crypto'
+import { chmod, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type {
+  CheckState,
+  TranslationIssue,
+  TranslationJobManifest,
+  TranslationPageRecord
+} from '../renderer/src/translation/types'
+
+export type TranslationArtifactKind = 'source.pdf' | 'candidate.pdf' | 'response.json'
+
+export interface TranslationJobStore {
+  writeManifest(manifest: TranslationJobManifest): Promise<void>
+  readManifest(jobId: string): Promise<TranslationJobManifest | null>
+  writeArtifact(
+    jobId: string,
+    hash: string,
+    bytes: Uint8Array,
+    kind?: TranslationArtifactKind
+  ): Promise<void>
+  readArtifact(
+    jobId: string,
+    hash: string,
+    kind?: TranslationArtifactKind
+  ): Promise<Uint8Array | null>
+  listRecoverable(): Promise<TranslationJobManifest[]>
+  delete(jobId: string): Promise<void>
+  purgeExpired(): Promise<void>
+}
+
+const IDENTIFIER = /^[a-f0-9-]{16,64}$/
+const ARTIFACT_KINDS = new Set<TranslationArtifactKind>([
+  'source.pdf',
+  'candidate.pdf',
+  'response.json'
+])
+const RECOVERABLE_STATES = new Set<TranslationJobManifest['state']>([
+  'preflight',
+  'running',
+  'ready',
+  'failed'
+])
+const TERMINAL_STATES = new Set<TranslationJobManifest['state']>(['applied', 'cancelled'])
+const JOB_STATES = new Set<TranslationJobManifest['state']>([
+  ...RECOVERABLE_STATES,
+  ...TERMINAL_STATES
+])
+const CHECK_STATES = new Set<CheckState>(['pending', 'passed', 'warning', 'failed', 'not-checked'])
+const PAGE_STATES = new Set<TranslationPageRecord['state']>([
+  'pending',
+  'translated',
+  'candidate-ready',
+  'failed',
+  'accepted'
+])
+const ISSUE_CODES = new Set<TranslationIssue['code']>([
+  'unsupported-page',
+  'missing-token',
+  'unknown-segment',
+  'page-geometry',
+  'font-fit',
+  'possible-overlap',
+  'possible-artwork-drift',
+  'modified-after-check'
+])
+const ONE_DAY_MS = 24 * 60 * 60 * 1000
+
+function assertIdentifier(value: unknown, label: 'job identifier' | 'artifact hash'): string {
+  if (typeof value !== 'string' || !IDENTIFIER.test(value)) {
+    throw new Error(`invalid translation ${label}`)
+  }
+  return value
+}
+
+function assertArtifactKind(value: unknown): TranslationArtifactKind {
+  if (typeof value !== 'string' || !ARTIFACT_KINDS.has(value as TranslationArtifactKind)) {
+    throw new Error('invalid translation artifact kind')
+  }
+  return value as TranslationArtifactKind
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  const keys = Object.keys(value)
+  return keys.length <= allowed.length && keys.every((key) => allowed.includes(key))
+}
+
+function isIsoDate(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value
+  )
+}
+
+function isHash(value: unknown): value is string {
+  return typeof value === 'string' && IDENTIFIER.test(value)
+}
+
+function isIssue(value: unknown): value is TranslationIssue {
+  return (
+    isRecord(value) &&
+    hasOnlyKeys(value, ['code', 'severity', 'pageId', 'message']) &&
+    ISSUE_CODES.has(value.code as TranslationIssue['code']) &&
+    (value.severity === 'blocking' || value.severity === 'warning') &&
+    typeof value.pageId === 'string' &&
+    typeof value.message === 'string'
+  )
+}
+
+function isPage(value: unknown): value is TranslationPageRecord {
+  return (
+    isRecord(value) &&
+    hasOnlyKeys(value, [
+      'pageId',
+      'sourceHash',
+      'requestHash',
+      'responseHash',
+      'candidateHash',
+      'state',
+      'issues'
+    ]) &&
+    typeof value.pageId === 'string' &&
+    isHash(value.sourceHash) &&
+    (value.requestHash === undefined || isHash(value.requestHash)) &&
+    (value.responseHash === undefined || isHash(value.responseHash)) &&
+    (value.candidateHash === undefined || isHash(value.candidateHash)) &&
+    PAGE_STATES.has(value.state as TranslationPageRecord['state']) &&
+    Array.isArray(value.issues) &&
+    value.issues.every(isIssue)
+  )
+}
+
+function assertManifest(value: unknown): asserts value is TranslationJobManifest {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, [
+      'schema',
+      'jobId',
+      'createdAt',
+      'expiresAt',
+      'sourceHash',
+      'targetLanguage',
+      'provider',
+      'model',
+      'state',
+      'guarantees',
+      'pages',
+      'exportHash'
+    ]) ||
+    value.schema !== 1
+  ) {
+    throw new Error('invalid translation job manifest')
+  }
+
+  assertIdentifier(value.jobId, 'job identifier')
+  const guarantees = value.guarantees
+  if (
+    !isIsoDate(value.createdAt) ||
+    !isIsoDate(value.expiresAt) ||
+    !isHash(value.sourceHash) ||
+    typeof value.targetLanguage !== 'string' ||
+    typeof value.provider !== 'string' ||
+    typeof value.model !== 'string' ||
+    !JOB_STATES.has(value.state as TranslationJobManifest['state']) ||
+    !isRecord(guarantees) ||
+    !hasOnlyKeys(guarantees, ['pdfStructure', 'layout', 'linguistic']) ||
+    !CHECK_STATES.has(guarantees.pdfStructure as CheckState) ||
+    !CHECK_STATES.has(guarantees.layout as CheckState) ||
+    (guarantees.linguistic !== 'not-reviewed' && guarantees.linguistic !== 'human-reviewed') ||
+    !Array.isArray(value.pages) ||
+    !value.pages.every(isPage) ||
+    (value.exportHash !== undefined && !isHash(value.exportHash))
+  ) {
+    throw new Error('invalid translation job manifest')
+  }
+}
+
+function isMissingFile(error: unknown): boolean {
+  return isRecord(error) && error.code === 'ENOENT'
+}
+
+export function createTranslationJobStore(
+  root: string,
+  now: () => Date = () => new Date()
+): TranslationJobStore {
+  async function ensurePrivateDirectory(directory: string): Promise<void> {
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    await chmod(directory, 0o700)
+  }
+
+  async function ensureRoot(): Promise<void> {
+    await ensurePrivateDirectory(root)
+  }
+
+  function jobDirectory(jobId: string): string {
+    return join(root, assertIdentifier(jobId, 'job identifier'))
+  }
+
+  function manifestPath(jobId: string): string {
+    return join(jobDirectory(jobId), 'manifest.json')
+  }
+
+  function artifactPath(
+    jobId: string,
+    hash: string,
+    kind: TranslationArtifactKind = 'candidate.pdf'
+  ): string {
+    return join(
+      jobDirectory(jobId),
+      `${assertIdentifier(hash, 'artifact hash')}.${assertArtifactKind(kind)}`
+    )
+  }
+
+  async function atomicWrite(path: string, bytes: Uint8Array): Promise<void> {
+    const tempPath = `${path}.${randomUUID()}.tmp`
+    try {
+      await writeFile(tempPath, bytes, { mode: 0o600, flag: 'wx' })
+      await rename(tempPath, path)
+    } finally {
+      await rm(tempPath, { force: true })
+    }
+  }
+
+  async function removeArtifacts(jobId: string): Promise<void> {
+    const directory = jobDirectory(jobId)
+    let entries
+    try {
+      entries = await readdir(directory, { withFileTypes: true })
+    } catch (error) {
+      if (isMissingFile(error)) return
+      throw error
+    }
+    await Promise.all(
+      entries
+        .filter((entry) => entry.name !== 'manifest.json')
+        .map((entry) => rm(join(directory, entry.name), { recursive: true, force: true }))
+    )
+  }
+
+  async function readManifest(jobId: string): Promise<TranslationJobManifest | null> {
+    let bytes
+    try {
+      bytes = await readFile(manifestPath(jobId))
+    } catch (error) {
+      if (isMissingFile(error)) return null
+      throw error
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(bytes.toString('utf8'))
+    } catch {
+      throw new Error('invalid translation job manifest')
+    }
+    assertManifest(parsed)
+    return parsed
+  }
+
+  async function deleteJob(jobId: string): Promise<void> {
+    await rm(jobDirectory(jobId), { recursive: true, force: true })
+  }
+
+  async function writeManifest(manifest: TranslationJobManifest): Promise<void> {
+    assertManifest(manifest)
+    await ensureRoot()
+    await ensurePrivateDirectory(jobDirectory(manifest.jobId))
+    await atomicWrite(
+      manifestPath(manifest.jobId),
+      new TextEncoder().encode(JSON.stringify(manifest))
+    )
+
+    if (TERMINAL_STATES.has(manifest.state)) {
+      await removeArtifacts(manifest.jobId)
+    }
+    if (manifest.exportHash) {
+      await deleteJob(manifest.jobId)
+    }
+  }
+
+  async function writeArtifact(
+    jobId: string,
+    hash: string,
+    bytes: Uint8Array,
+    kind: TranslationArtifactKind = 'candidate.pdf'
+  ): Promise<void> {
+    if (!(bytes instanceof Uint8Array)) {
+      throw new Error('invalid translation artifact payload')
+    }
+    assertArtifactKind(kind)
+    await ensureRoot()
+    await ensurePrivateDirectory(jobDirectory(jobId))
+    const manifest = await readManifest(jobId)
+    if (!manifest || TERMINAL_STATES.has(manifest.state) || manifest.exportHash) {
+      throw new Error('translation job is not accepting artifacts')
+    }
+    await atomicWrite(artifactPath(jobId, hash, kind), bytes)
+  }
+
+  async function readArtifact(
+    jobId: string,
+    hash: string,
+    kind: TranslationArtifactKind = 'candidate.pdf'
+  ): Promise<Uint8Array | null> {
+    let bytes
+    try {
+      bytes = await readFile(artifactPath(jobId, hash, kind))
+    } catch (error) {
+      if (isMissingFile(error)) return null
+      throw error
+    }
+    return Uint8Array.from(bytes)
+  }
+
+  async function jobIds(): Promise<string[]> {
+    await ensureRoot()
+    const entries = await readdir(root, { withFileTypes: true })
+    return entries
+      .filter((entry) => entry.isDirectory() && IDENTIFIER.test(entry.name))
+      .map((entry) => entry.name)
+      .sort()
+  }
+
+  async function purgeExpired(): Promise<void> {
+    for (const jobId of await jobIds()) {
+      let manifest
+      try {
+        manifest = await readManifest(jobId)
+      } catch {
+        await deleteJob(jobId)
+        continue
+      }
+      if (!manifest) {
+        await deleteJob(jobId)
+        continue
+      }
+
+      const expiresAt = Date.parse(manifest.createdAt) + ONE_DAY_MS
+      if (now().getTime() >= expiresAt || manifest.exportHash) {
+        await deleteJob(jobId)
+      } else if (TERMINAL_STATES.has(manifest.state)) {
+        await removeArtifacts(jobId)
+      }
+    }
+  }
+
+  async function listRecoverable(): Promise<TranslationJobManifest[]> {
+    await purgeExpired()
+    const manifests = await Promise.all((await jobIds()).map((jobId) => readManifest(jobId)))
+    return manifests
+      .filter(
+        (manifest): manifest is TranslationJobManifest =>
+          manifest !== null && RECOVERABLE_STATES.has(manifest.state)
+      )
+      .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+  }
+
+  return {
+    writeManifest,
+    readManifest,
+    writeArtifact,
+    readArtifact,
+    listRecoverable,
+    delete: deleteJob,
+    purgeExpired
+  }
+}

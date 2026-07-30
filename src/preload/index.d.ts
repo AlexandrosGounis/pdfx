@@ -1,4 +1,4 @@
-import type { PdfxApi } from './index'
+import type { PdfxApi, TranslationArtifactKind } from './index'
 
 declare global {
   interface Window {
@@ -6,4 +6,5 @@ declare global {
   }
 }
 
+export type { TranslationArtifactKind }
 export {}

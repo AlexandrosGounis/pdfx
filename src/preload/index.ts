@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { TranslationJobManifest } from '../renderer/src/translation/types'
 
 export interface OpenedFile {
   name: string
@@ -15,8 +16,32 @@ export interface SaveFilter {
   extensions: string[]
 }
 
+export type TranslationArtifactKind = 'source.pdf' | 'candidate.pdf' | 'response.json'
+
 const api = {
   platform: process.platform,
+  translationJobs: {
+    writeManifest: (manifest: TranslationJobManifest): Promise<void> =>
+      ipcRenderer.invoke('translation-job:write-manifest', manifest),
+    readManifest: (jobId: string): Promise<TranslationJobManifest | null> =>
+      ipcRenderer.invoke('translation-job:read-manifest', jobId),
+    writeArtifact: (
+      jobId: string,
+      hash: string,
+      kind: TranslationArtifactKind,
+      bytes: Uint8Array
+    ): Promise<void> =>
+      ipcRenderer.invoke('translation-job:write-artifact', jobId, hash, kind, bytes),
+    readArtifact: (
+      jobId: string,
+      hash: string,
+      kind: TranslationArtifactKind
+    ): Promise<Uint8Array | null> =>
+      ipcRenderer.invoke('translation-job:read-artifact', jobId, hash, kind),
+    listRecoverable: (): Promise<TranslationJobManifest[]> =>
+      ipcRenderer.invoke('translation-job:list-recoverable'),
+    delete: (jobId: string): Promise<void> => ipcRenderer.invoke('translation-job:delete', jobId)
+  },
   rendererReady: (): Promise<void> => ipcRenderer.invoke('pdfx:renderer-ready'),
   chooseSavePath: (defaultName: string, filter?: SaveFilter): Promise<string | null> =>
     ipcRenderer.invoke('pdfx:choose-save-path', defaultName, filter),
@@ -57,7 +82,9 @@ const api = {
   }
 }
 
-export type PdfxApi = typeof api
+export type PdfxApi = Omit<typeof api, 'translationJobs'> & {
+  translationJobs?: typeof api.translationJobs
+}
 
 if (process.contextIsolated) {
   try {
