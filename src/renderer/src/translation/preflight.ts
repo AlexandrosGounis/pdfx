@@ -38,16 +38,30 @@ interface WordOccurrence {
 
 const WORD_PATTERN = /\p{L}+(?:['’‑-]\p{L}+)*/gu
 
-function isProperNameCandidate(match: RegExpExecArray): boolean {
+function isSentenceInitial(source: string, index: number): boolean {
+  let cursor = index - 1
+  while (cursor >= 0) {
+    if (source[cursor] === '\n') return true
+    if (!/\s/u.test(source[cursor])) break
+    cursor--
+  }
+  return cursor < 0 || /[.!?]/u.test(source[cursor])
+}
+
+function isProperNameCandidate(source: string, match: RegExpExecArray): boolean {
   const [word] = match
-  return /^(?=[\p{L}\p{M}'’‑-]*\p{Ll})\p{Lu}[\p{L}\p{M}'’‑-]+$/u.test(word)
+  const capitalized = /^(?=[\p{L}\p{M}'’‑-]*\p{Ll})\p{Lu}[\p{L}\p{M}'’‑-]+$/u.test(word)
+  if (!capitalized) return false
+
+  const strongCompound = /['’‑-]\p{Lu}/u.test(word)
+  return strongCompound || !isSentenceInitial(source, match.index)
 }
 
 function sourceWords(source: string): WordOccurrence[] {
   return Array.from(source.matchAll(WORD_PATTERN), (match) => ({
     text: match[0],
     key: match[0].toLowerCase(),
-    properNameCandidate: isProperNameCandidate(match)
+    properNameCandidate: isProperNameCandidate(source, match)
   }))
 }
 
@@ -74,6 +88,21 @@ function cloneSegment(segment: PageSegment): PageSegment {
   return { ...segment, rect: { ...segment.rect } }
 }
 
+function freezeTranslationDocumentPlan(plan: TranslationDocumentPlan): TranslationDocumentPlan {
+  Object.freeze(plan.protectedTokens)
+  Object.freeze(plan.repeatedTerms)
+  for (const page of plan.pages) {
+    for (const segment of page.segments) {
+      Object.freeze(segment.rect)
+      Object.freeze(segment)
+    }
+    Object.freeze(page.segments)
+    Object.freeze(page)
+  }
+  Object.freeze(plan.pages)
+  return Object.freeze(plan)
+}
+
 export function buildTranslationDocumentPlan(
   input: TranslationPreflightInput
 ): TranslationDocumentPlan {
@@ -86,17 +115,16 @@ export function buildTranslationDocumentPlan(
     }
   })
   const source = pages
-    .flatMap((page) => page.segments)
-    .map((segment) => segment.text)
+    .map((page) => page.segments.map((segment) => segment.text).join(' '))
     .join('\n')
 
-  return {
+  return freezeTranslationDocumentPlan({
     sourceHash: input.sourceHash,
     targetLanguage: input.targetLanguage,
     protectedTokens: extractCriticalTokens(source),
     repeatedTerms: collectContextTerms(source),
     pages
-  }
+  })
 }
 
 export function preflightTranslationDocument(
@@ -120,4 +148,11 @@ export function preflightTranslationDocument(
   }
 
   return plan
+}
+
+export function runWithTranslationPreflight<T>(
+  input: TranslationPreflightInput,
+  consumer: (plan: TranslationDocumentPlan) => T
+): T {
+  return consumer(preflightTranslationDocument(input))
 }

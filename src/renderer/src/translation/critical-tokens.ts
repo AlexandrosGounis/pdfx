@@ -5,7 +5,13 @@ export interface CriticalTokenMismatch {
 }
 
 const CRITICAL_TOKEN_PATTERN =
-  /(?<url>https?:\/\/[^\s<>"']+)|(?<percentage>[+-]?\d+(?:[.,]\d+)*\s*%)|(?<citation>\[\s*\d+(?:\s*[,;]\s*\d+)*\s*\]|\(\s*\d+(?:\s*[,;]\s*\d+)*\s*\)|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)|(?<form>(?<![\p{L}\d_/-])(?=[\p{L}\d_/-]*\p{L})(?=[\p{L}\d_/-]*\d)[\p{L}\d_/-]+(?![\p{L}\d_/-]))|(?<allCaps>(?=(?:[\p{Lu}\d_-]*\p{Lu}){2})[\p{Lu}\d]+(?:[_-][\p{Lu}\d]+)*)|(?<number>[+-]?\d+(?:[.,]\d+)*)|(?<symbol>[®™©])/gu
+  /(?<url>https?:\/\/[^\s<>"']+)|(?<percentage>[+-]?\d+(?:[.,]\d+)*\s*%)|(?<citation>\[\s*\d+(?:\s*[,;]\s*\d+)*\s*\]|\(\s*\d+(?:\s*[,;]\s*\d+)*\s*\)|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)|(?<form>(?<![\p{L}\d_/-])(?=[\p{L}\d_/-]*\p{L})(?=[\p{L}\d_/-]*\d)[\p{L}\d_/-]+(?![\p{L}\d_/-]))|(?<allCaps>(?<![\p{L}\p{N}_])(?=(?:[\p{Lu}\d_-]*\p{Lu}){2})[\p{Lu}\d]+(?:[_-][\p{Lu}\d]+)*(?![\p{L}\p{N}_]))|(?<number>[+-]?\d+(?:[.,]\d+)*)|(?<symbol>[®™©])/gu
+
+function normalizeNumericToken(token: string): string {
+  const decimal = /^([+-]?\d+)([.,])(\d+)$/u.exec(token)
+  if (!decimal || decimal[3].length === 3) return token
+  return `${decimal[1]}.${decimal[3]}`
+}
 
 function normalizeToken(match: RegExpExecArray): string {
   const groups = match.groups ?? {}
@@ -13,10 +19,10 @@ function normalizeToken(match: RegExpExecArray): string {
     return groups.url.replace(/[),.;:!?]+$/u, '')
   }
   if (groups.percentage) {
-    return `${groups.percentage.replace(/\s*%$/u, '').replaceAll(',', '.')}%`
+    return `${normalizeNumericToken(groups.percentage.replace(/\s*%$/u, ''))}%`
   }
   if (groups.number) {
-    return groups.number.replaceAll(',', '.')
+    return normalizeNumericToken(groups.number)
   }
   if (groups.citation?.startsWith('[')) {
     return `[${groups.citation.slice(1, -1).replace(/\s+/gu, '')}]`
