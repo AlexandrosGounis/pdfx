@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { Replacement } from '../ai/doc-bridge'
 import { generateAiObject } from '../ai/provider'
 import { MIN_CONDENSE } from '../pdfx/translate-fit'
+import { extractCriticalTokens } from './critical-tokens'
 import { canonicalizeJson, sha256 } from './hash'
 import type { TranslationDocumentPlan } from './preflight'
 import { retryProviderCall, type Sleep } from './retry'
@@ -182,6 +183,10 @@ function findSupportedPage(plan: TranslationDocumentPlan, pageId: string) {
 
 function canonicalPageRequest(plan: TranslationDocumentPlan, pageId: string): string {
   const page = findSupportedPage(plan, pageId)
+  const pageSource = page.segments
+    .filter((segment) => segment.text.trim().length > 0)
+    .map((segment) => segment.text)
+    .join(' ')
   const request: CanonicalPageRequest = {
     schema: 1,
     task: 'translate-page',
@@ -194,7 +199,7 @@ function canonicalPageRequest(plan: TranslationDocumentPlan, pageId: string): st
     context: {
       sourceHash: plan.sourceHash,
       targetLanguage: plan.targetLanguage,
-      protectedTokens: [...plan.protectedTokens],
+      protectedTokens: extractCriticalTokens(pageSource),
       repeatedTerms: [...plan.repeatedTerms]
     },
     page: {

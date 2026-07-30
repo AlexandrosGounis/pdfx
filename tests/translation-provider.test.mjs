@@ -159,6 +159,73 @@ test('the canonical request contains the frozen job context and every source seg
   assert.match(response.responseHash, /^[a-f0-9]{64}$/)
 })
 
+test('each page request protects only its own critical tokens while keeping document context', async () => {
+  const sourcePlan = {
+    sourceHash: 'b'.repeat(64),
+    targetLanguage: 'de',
+    protectedTokens: [
+      'https://one.test/a',
+      'RX-7',
+      '5',
+      '5',
+      'https://two.test/b',
+      'ZX-9',
+      '8',
+      '8'
+    ],
+    repeatedTerms: ['Acme', 'valve'],
+    pages: [
+      {
+        pageId: 'page-1',
+        kind: 'text-native',
+        segments: [
+          segment('Visit https://one.test/a with RX-7.', 0),
+          segment('Refs 5, 5.', 1),
+          segment('   ', 2)
+        ]
+      },
+      {
+        pageId: 'page-2',
+        kind: 'text-native',
+        segments: [segment('Visit https://two.test/b with ZX-9.', 0), segment('Refs 8, 8.', 1)]
+      }
+    ]
+  }
+  const requests = new Map()
+  const { instance } = translator({
+    generateObject: async ({ prompt }) => {
+      const request = JSON.parse(prompt)
+      requests.set(request.page.pageId, { prompt, request })
+      return {
+        replacements: request.page.segments
+          .filter(({ text }) => text.trim().length > 0)
+          .map(({ segment: index }) => ({ segment: index, text: `Translated ${index}` }))
+      }
+    }
+  })
+
+  const first = await instance.translatePage(sourcePlan, 'page-1', new AbortController().signal)
+  const second = await instance.translatePage(sourcePlan, 'page-2', new AbortController().signal)
+  const firstRequest = requests.get('page-1')
+  const secondRequest = requests.get('page-2')
+
+  assert.deepEqual(firstRequest.request.context, {
+    protectedTokens: ['https://one.test/a', 'RX-7', '5', '5'],
+    repeatedTerms: ['Acme', 'valve'],
+    sourceHash: 'b'.repeat(64),
+    targetLanguage: 'de'
+  })
+  assert.deepEqual(secondRequest.request.context, {
+    protectedTokens: ['https://two.test/b', 'ZX-9', '8', '8'],
+    repeatedTerms: ['Acme', 'valve'],
+    sourceHash: 'b'.repeat(64),
+    targetLanguage: 'de'
+  })
+  assert.equal(first.requestHash, hashBytes(new TextEncoder().encode(firstRequest.prompt)))
+  assert.equal(second.requestHash, hashBytes(new TextEncoder().encode(secondRequest.prompt)))
+  assert.notEqual(first.requestHash, second.requestHash)
+})
+
 test('HTTP 429 and 5xx retry with deterministic backoff for at most three total attempts', async () => {
   for (const statusCode of [429, 500, 503]) {
     let attempts = 0
