@@ -4,14 +4,112 @@ import * as pageOps from './doc-ops/pages'
 import * as moveOps from './doc-ops/move'
 import { useClipboard } from './useClipboard'
 import { ACTIONS } from './undo'
-import type { PagePlacement, PageSourceUndoEntry, UndoEntry } from './undo'
+import type {
+  PagePlacement,
+  PageSourceBatchSwap,
+  PageSourceBatchUndoEntry,
+  PageSourceUndoEntry,
+  UndoEntry
+} from './undo'
 import type { SelectedTarget } from './selection'
 import type { PageRef } from './types'
 import type { DocEntry, PageEntry, PdfSource } from '../types'
+import type { PageMutationChannel, PageMutationOrigin } from '../translation/job'
+
+export interface ReplacePageSourcesOptions {
+  emitMutation?: boolean
+  origin?: PageMutationOrigin
+}
+
+function swappedDocs(docs: DocEntry[], swaps: readonly PageSourceBatchSwap[]): DocEntry[] {
+  const byPageId = new Map(swaps.map((swap) => [swap.pageId, swap]))
+  return docs.map((doc) => {
+    if (!doc.pages.some((page) => byPageId.has(page.id))) return doc
+    return {
+      ...doc,
+      pages: doc.pages.map((page) => {
+        const swap = byPageId.get(page.id)
+        return swap ? { ...page, source: swap.source, pageIndex: swap.pageIndex } : page
+      })
+    }
+  })
+}
+
+function validateBatch(
+  docs: readonly DocEntry[],
+  replacements: readonly PageSourceBatchSwap[]
+): PageSourceBatchSwap[] {
+  if (replacements.length === 0) {
+    throw new Error('Page source batch cannot be empty')
+  }
+  const pageIds = new Set<string>()
+  const pages = new Map(docs.flatMap((doc) => doc.pages).map((page) => [page.id, page]))
+  return replacements.map((replacement) => {
+    if (pageIds.has(replacement.pageId)) {
+      throw new Error(`Page source batch contains duplicate page ${replacement.pageId}`)
+    }
+    pageIds.add(replacement.pageId)
+    if (!pages.has(replacement.pageId)) {
+      throw new Error(`Page source batch references missing page ${replacement.pageId}`)
+    }
+    if (!Number.isInteger(replacement.pageIndex) || replacement.pageIndex < 0) {
+      throw new Error(`Page source batch has invalid index for page ${replacement.pageId}`)
+    }
+    return { ...replacement }
+  })
+}
+
+export function replacePageSourcesAtomically(
+  docs: DocEntry[],
+  replacements: readonly PageSourceBatchSwap[],
+  pushUndo: (entry: UndoEntry) => void,
+  setDocs: (docs: DocEntry[]) => void,
+  mutations?: PageMutationChannel,
+  options: ReplacePageSourcesOptions = {}
+): PageSourceBatchUndoEntry {
+  const after = validateBatch(docs, replacements)
+  const pages = new Map(docs.flatMap((doc) => doc.pages).map((page) => [page.id, page]))
+  const before = after.map(({ pageId }) => {
+    const page = pages.get(pageId) as PageEntry
+    return { pageId, source: page.source, pageIndex: page.pageIndex }
+  })
+  const entry: PageSourceBatchUndoEntry = {
+    action: ACTIONS.PAGE_SOURCE_BATCH,
+    value: 'batch',
+    payload: { before, after }
+  }
+  const next = swappedDocs(docs, after)
+  pushUndo(entry)
+  setDocs(next)
+  if (options.emitMutation !== false) {
+    mutations?.emit({
+      pageIds: after.map(({ pageId }) => pageId),
+      origin: options.origin ?? 'manual'
+    })
+  }
+  return entry
+}
+
+export function applyPageSourceBatchAtomically(
+  docs: DocEntry[],
+  entry: PageSourceBatchUndoEntry,
+  direction: 'undo' | 'redo',
+  setDocs: (docs: DocEntry[]) => void,
+  mutations?: PageMutationChannel
+): void {
+  const swaps = direction === 'undo' ? entry.payload.before : entry.payload.after
+  validateBatch(docs, swaps)
+  setDocs(swappedDocs(docs, swaps))
+  mutations?.emit({
+    pageIds: swaps.map(({ pageId }) => pageId),
+    origin: direction
+  })
+}
 
 export function useCollection(
   flash: (message: string) => void,
-  pushUndo: (entry: UndoEntry) => void
+  pushUndo: (entry: UndoEntry) => void,
+  mutations?: PageMutationChannel
 ) {
   const [docs, setDocs] = useState<DocEntry[]>([])
   const [selected, setSelected] = useState<PageRef | null>(null)
@@ -120,7 +218,12 @@ export function useCollection(
   }, [])
 
   const replacePageSource = useCallback(
-    (pageId: string, source: PdfSource, pageIndex: number) => {
+    (
+      pageId: string,
+      source: PdfSource,
+      pageIndex: number,
+      options: ReplacePageSourcesOptions = {}
+    ) => {
       const page = docsRef.current.flatMap((d) => d.pages).find((p) => p.id === pageId)
       if (!page) return
       pushUndo({
@@ -133,14 +236,56 @@ export function useCollection(
         }
       })
       setDocs((prev) => pageOps.swapPageSource(prev, pageId, { source, pageIndex }))
+      if (options.emitMutation !== false) {
+        mutations?.emit({ pageIds: [pageId], origin: options.origin ?? 'manual' })
+      }
     },
-    [pushUndo]
+    [pushUndo, mutations]
   )
 
-  const applyPageSource = useCallback((entry: PageSourceUndoEntry, direction: 'undo' | 'redo') => {
-    const swap = direction === 'undo' ? entry.payload.before : entry.payload.after
-    setDocs((prev) => pageOps.swapPageSource(prev, entry.payload.pageId, swap))
-  }, [])
+  const applyPageSource = useCallback(
+    (entry: PageSourceUndoEntry, direction: 'undo' | 'redo') => {
+      const swap = direction === 'undo' ? entry.payload.before : entry.payload.after
+      setDocs((prev) => pageOps.swapPageSource(prev, entry.payload.pageId, swap))
+      mutations?.emit({ pageIds: [entry.payload.pageId], origin: direction })
+    },
+    [mutations]
+  )
+
+  const replacePageSources = useCallback(
+    (replacements: readonly PageSourceBatchSwap[], options?: ReplacePageSourcesOptions) => {
+      const current = docsRef.current
+      return replacePageSourcesAtomically(
+        current,
+        replacements,
+        pushUndo,
+        (next) => {
+          docsRef.current = next
+          setDocs(next)
+        },
+        mutations,
+        options
+      )
+    },
+    [pushUndo, mutations]
+  )
+
+  const applyPageSourceBatch = useCallback(
+    (entry: PageSourceBatchUndoEntry, direction: 'undo' | 'redo') => {
+      const current = docsRef.current
+      applyPageSourceBatchAtomically(
+        current,
+        entry,
+        direction,
+        (next) => {
+          docsRef.current = next
+          setDocs(next)
+        },
+        mutations
+      )
+    },
+    [mutations]
+  )
 
   const spliceDocsAfter = useCallback((anchorDocId: string | null, newDocs: DocEntry[]) => {
     if (newDocs.length === 0) return
@@ -170,7 +315,9 @@ export function useCollection(
     movePageToNewDoc,
     placePageAt,
     replacePageSource,
+    replacePageSources,
     applyPageSource,
+    applyPageSourceBatch,
     spliceDocsAfter
   }
 }

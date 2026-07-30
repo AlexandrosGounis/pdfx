@@ -28,6 +28,7 @@ import { useAiActivity } from './ai/activity/useAiActivity'
 import { withActivity } from './ai/activity/tracker'
 import { AiActivityProvider } from './ai/activity/context'
 import { AiChatPanel } from './components/ai/AiChatPanel'
+import { createPageMutationChannel } from './translation/job'
 
 const TOAST_MS = 4000
 
@@ -45,11 +46,12 @@ export default function App(): React.JSX.Element {
     toastTimer.current = setTimeout(() => setToast(null), TOAST_MS)
   }, [])
 
+  const pageMutations = useMemo(createPageMutationChannel, [])
   const undoStack = useUndoStack()
   const markState = useMarks(undoStack.push)
   const formState = useFormValues()
   const elementState = useElements(undoStack.push)
-  const collection = useCollection(flash, undoStack.push)
+  const collection = useCollection(flash, undoStack.push, pageMutations)
   const fullViewState = useFullView()
   const docs = collection.docs
   const layout = useMemo(() => computeLayout(docs), [docs])
@@ -64,7 +66,72 @@ export default function App(): React.JSX.Element {
   const aiActivity = useAiActivity()
   const { getOcrWords, ocrStatus } = searchIndex
   const aiOcr = useMemo(() => ({ getOcrWords, ocrStatus }), [getOcrWords, ocrStatus])
-  const aiBridge = useAiBridge(collection, elementState, formState, markState, aiOcr, aiFocus)
+  const aiCollection = useMemo(
+    () => ({
+      ...collection,
+      replacePageSource: (
+        ...[pageId, source, pageIndex]: Parameters<typeof collection.replacePageSource>
+      ) => collection.replacePageSource(pageId, source, pageIndex, { origin: 'chat' })
+    }),
+    [collection]
+  )
+  const aiMarkState = useMemo(
+    () => ({
+      ...markState,
+      addMark: (...args: Parameters<typeof markState.addMark>) => {
+        const result = markState.addMark(...args)
+        if (args[2].length > 0) {
+          pageMutations.emit({ pageIds: [args[0]], origin: 'chat' })
+        }
+        return result
+      },
+      clearMarks: (...args: Parameters<typeof markState.clearMarks>) => {
+        const removed = markState.clearMarks(...args)
+        if (removed > 0) pageMutations.emit({ pageIds: [args[0]], origin: 'chat' })
+        return removed
+      }
+    }),
+    [markState, pageMutations]
+  )
+  const aiElementState = useMemo(
+    () => ({
+      ...elementState,
+      addInk: (...args: Parameters<typeof elementState.addInk>) => {
+        const added = elementState.addInk(...args)
+        if (added) pageMutations.emit({ pageIds: [args[0]], origin: 'chat' })
+        return added
+      },
+      addTexts: (...args: Parameters<typeof elementState.addTexts>) => {
+        const added = elementState.addTexts(...args)
+        if (added.length > 0) pageMutations.emit({ pageIds: [args[0]], origin: 'chat' })
+        return added
+      }
+    }),
+    [elementState, pageMutations]
+  )
+  const aiFormState = useMemo(
+    () => ({
+      ...formState,
+      setFieldValue: (...args: Parameters<typeof formState.setFieldValue>) => {
+        const result = formState.setFieldValue(...args)
+        const pageIds = docs
+          .flatMap((doc) => doc.pages)
+          .filter((page) => page.source.id === args[0])
+          .map((page) => page.id)
+        pageMutations.emit({ pageIds, origin: 'chat' })
+        return result
+      }
+    }),
+    [formState, docs, pageMutations]
+  )
+  const aiBridge = useAiBridge(
+    aiCollection,
+    aiElementState,
+    aiFormState,
+    aiMarkState,
+    aiOcr,
+    aiFocus
+  )
   const trackedAiBridge = useMemo(
     () => withActivity(aiBridge, aiActivity.tracker),
     [aiBridge, aiActivity.tracker]
@@ -115,23 +182,156 @@ export default function App(): React.JSX.Element {
   const { undo: popUndo, redo: popRedo } = undoStack
   const { applyUndo: applyMarkUndo, applyRedo: applyMarkRedo } = markState
   const { applyUndo: applyElementUndo, applyRedo: applyElementRedo } = elementState
-  const { placePageAt, applyPageSource } = collection
+  const { placePageAt, applyPageSource, applyPageSourceBatch } = collection
   const onUndo = useCallback(() => {
     const entry = popUndo()
     if (!entry) return
-    if (entry.action === ACTIONS.MARK) applyMarkUndo(entry)
-    else if (entry.action === ACTIONS.ELEMENT) applyElementUndo(entry)
-    else if (entry.action === ACTIONS.PAGE_SOURCE) applyPageSource(entry, 'undo')
+    if (entry.action === ACTIONS.MARK) {
+      applyMarkUndo(entry)
+      const pageIds =
+        entry.value === 'restore'
+          ? [
+              ...new Set([
+                ...Object.keys(entry.payload.before),
+                ...Object.keys(entry.payload.after)
+              ])
+            ]
+          : [entry.payload.pageId]
+      pageMutations.emit({ pageIds, origin: 'undo' })
+    } else if (entry.action === ACTIONS.ELEMENT) {
+      applyElementUndo(entry)
+      pageMutations.emit({ pageIds: [entry.payload.pageId], origin: 'undo' })
+    } else if (entry.action === ACTIONS.PAGE_SOURCE) applyPageSource(entry, 'undo')
+    else if (entry.action === ACTIONS.PAGE_SOURCE_BATCH) applyPageSourceBatch(entry, 'undo')
     else flipPages(() => placePageAt(entry.payload.pageId, entry.payload.from))
-  }, [popUndo, applyMarkUndo, applyElementUndo, applyPageSource, placePageAt])
+  }, [
+    popUndo,
+    applyMarkUndo,
+    applyElementUndo,
+    applyPageSource,
+    applyPageSourceBatch,
+    placePageAt,
+    pageMutations
+  ])
   const onRedo = useCallback(() => {
     const entry = popRedo()
     if (!entry) return
-    if (entry.action === ACTIONS.MARK) applyMarkRedo(entry)
-    else if (entry.action === ACTIONS.ELEMENT) applyElementRedo(entry)
-    else if (entry.action === ACTIONS.PAGE_SOURCE) applyPageSource(entry, 'redo')
+    if (entry.action === ACTIONS.MARK) {
+      applyMarkRedo(entry)
+      const pageIds =
+        entry.value === 'restore'
+          ? [
+              ...new Set([
+                ...Object.keys(entry.payload.before),
+                ...Object.keys(entry.payload.after)
+              ])
+            ]
+          : [entry.payload.pageId]
+      pageMutations.emit({ pageIds, origin: 'redo' })
+    } else if (entry.action === ACTIONS.ELEMENT) {
+      applyElementRedo(entry)
+      pageMutations.emit({ pageIds: [entry.payload.pageId], origin: 'redo' })
+    } else if (entry.action === ACTIONS.PAGE_SOURCE) applyPageSource(entry, 'redo')
+    else if (entry.action === ACTIONS.PAGE_SOURCE_BATCH) applyPageSourceBatch(entry, 'redo')
     else flipPages(() => placePageAt(entry.payload.pageId, entry.payload.to))
-  }, [popRedo, applyMarkRedo, applyElementRedo, applyPageSource, placePageAt])
+  }, [
+    popRedo,
+    applyMarkRedo,
+    applyElementRedo,
+    applyPageSource,
+    applyPageSourceBatch,
+    placePageAt,
+    pageMutations
+  ])
+
+  const manualToggleMark = useCallback(
+    (...args: Parameters<typeof markState.toggleMark>) => {
+      const result = markState.toggleMark(...args)
+      if (args[2].length > 0) pageMutations.emit({ pageIds: [args[0]], origin: 'manual' })
+      return result
+    },
+    [markState, pageMutations]
+  )
+  const manualRestoreMarks = useCallback(
+    (...args: Parameters<typeof markState.restoreMarks>) => {
+      const next = args[0]
+      const pageIds = [...new Set([...Object.keys(markState.marks), ...Object.keys(next)])].filter(
+        (pageId) => markState.marks[pageId] !== next[pageId]
+      )
+      const result = markState.restoreMarks(...args)
+      pageMutations.emit({ pageIds, origin: 'manual' })
+      return result
+    },
+    [markState, pageMutations]
+  )
+  const manualSetFieldValue = useCallback(
+    (...args: Parameters<typeof formState.setFieldValue>) => {
+      const result = formState.setFieldValue(...args)
+      const pageIds = docs
+        .flatMap((doc) => doc.pages)
+        .filter((page) => page.source.id === args[0])
+        .map((page) => page.id)
+      pageMutations.emit({ pageIds, origin: 'form' })
+      return result
+    },
+    [formState, docs, pageMutations]
+  )
+  const manualAddInk = useCallback(
+    (...args: Parameters<typeof elementState.addInk>) => {
+      const added = elementState.addInk(...args)
+      if (added) pageMutations.emit({ pageIds: [args[0]], origin: 'manual' })
+      return added
+    },
+    [elementState, pageMutations]
+  )
+  const manualAddText = useCallback(
+    (...args: Parameters<typeof elementState.addText>) => {
+      const added = elementState.addText(...args)
+      if (added) pageMutations.emit({ pageIds: [args[0]], origin: 'manual' })
+      return added
+    },
+    [elementState, pageMutations]
+  )
+  const manualRemoveElement = useCallback(
+    (...args: Parameters<typeof elementState.removeElement>) => {
+      const existed = elementState.elements[args[0]]?.some((element) => element.id === args[1])
+      const result = elementState.removeElement(...args)
+      if (existed) pageMutations.emit({ pageIds: [args[0]], origin: 'manual' })
+      return result
+    },
+    [elementState, pageMutations]
+  )
+  const manualMoveElement = useCallback(
+    (...args: Parameters<typeof elementState.moveElement>) => {
+      const existed = elementState.elements[args[0]]?.some((element) => element.id === args[1])
+      const result = elementState.moveElement(...args)
+      if (existed) pageMutations.emit({ pageIds: [args[0]], origin: 'manual' })
+      return result
+    },
+    [elementState, pageMutations]
+  )
+  const manualToggleTextMark = useCallback(
+    (...args: Parameters<typeof elementState.toggleTextMark>) => {
+      const existed = elementState.elements[args[0]]?.some(
+        (element) => element.id === args[1] && element.kind === 'text'
+      )
+      const result = elementState.toggleTextMark(...args)
+      if (existed) pageMutations.emit({ pageIds: [args[0]], origin: 'manual' })
+      return result
+    },
+    [elementState, pageMutations]
+  )
+  const manualUpdateText = useCallback(
+    (...args: Parameters<typeof elementState.updateText>) => {
+      const existed = elementState.elements[args[0]]?.some(
+        (element) => element.id === args[1] && element.kind === 'text'
+      )
+      const result = elementState.updateText(...args)
+      if (existed) pageMutations.emit({ pageIds: [args[0]], origin: 'manual' })
+      return result
+    },
+    [elementState, pageMutations]
+  )
 
   useKeyboardShortcuts({
     active: !fullViewState.fullView,
@@ -251,17 +451,17 @@ export default function App(): React.JSX.Element {
               startPageId={fullView.pageId}
               originRect={fullView.originRect}
               marks={markState.marks}
-              onToggleMark={markState.toggleMark}
-              onRestoreMarks={markState.restoreMarks}
+              onToggleMark={manualToggleMark}
+              onRestoreMarks={manualRestoreMarks}
               formValues={formState.values}
-              onFieldChange={formState.setFieldValue}
+              onFieldChange={manualSetFieldValue}
               elements={elementState.elements}
-              onAddInk={elementState.addInk}
-              onAddText={elementState.addText}
-              onRemoveElement={elementState.removeElement}
-              onMoveElement={elementState.moveElement}
-              onToggleTextMark={elementState.toggleTextMark}
-              onUpdateText={elementState.updateText}
+              onAddInk={manualAddInk}
+              onAddText={manualAddText}
+              onRemoveElement={manualRemoveElement}
+              onMoveElement={manualMoveElement}
+              onToggleTextMark={manualToggleTextMark}
+              onUpdateText={manualUpdateText}
               onActivePageChange={fullViewState.setHiddenPageId}
               onClose={fullViewState.closeFullView}
             />

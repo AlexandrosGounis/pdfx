@@ -23,6 +23,7 @@ export interface TranslationIssue {
     | 'possible-overlap'
     | 'possible-artwork-drift'
     | 'modified-after-check'
+    | 'provider-failure'
   severity: 'blocking' | 'warning'
   pageId: string
   message: string
@@ -31,6 +32,7 @@ export interface TranslationIssue {
 export interface TranslationPageRecord {
   pageId: string
   sourceHash: string
+  sourcePageIndex?: number
   requestHash?: string
   responseHash?: string
   candidateHash?: string

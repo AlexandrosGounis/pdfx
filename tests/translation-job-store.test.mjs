@@ -260,3 +260,80 @@ test('writes use private permissions, leave no temp files, and delete is idempot
   await store.delete(manifest.jobId)
   assert.equal(await store.readManifest(manifest.jobId), null)
 })
+
+test('a preflight manifest may bind source hashes and page indexes exactly once', async () => {
+  const root = await temporaryRoot()
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const manifest = makeManifest({
+    jobId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    sourceHash: 'a'.repeat(64),
+    targetLanguage: 'fr',
+    pageIds: ['page-1', 'page-2'],
+    provider: 'mock',
+    model: 'mock',
+    now: new Date('2026-07-30T09:00:00Z')
+  })
+  await store.writeManifest(manifest)
+  const bound = {
+    ...manifest,
+    state: 'running',
+    pages: [
+      { ...manifest.pages[0], sourceHash: 'b'.repeat(64), sourcePageIndex: 0 },
+      { ...manifest.pages[1], sourceHash: 'b'.repeat(64), sourcePageIndex: 1 }
+    ]
+  }
+
+  await store.writeManifest(bound)
+  assert.deepEqual((await store.readManifest(manifest.jobId)).pages, bound.pages)
+
+  await assert.rejects(
+    store.writeManifest({
+      ...bound,
+      pages: [bound.pages[0], { ...bound.pages[1], sourcePageIndex: 0 }]
+    }),
+    /immutable translation page identity/
+  )
+  await assert.rejects(
+    store.writeManifest({
+      ...bound,
+      pages: [{ ...bound.pages[0], sourceHash: 'c'.repeat(64) }, bound.pages[1]]
+    }),
+    /immutable translation page identity/
+  )
+})
+
+test('source identity binding rejects reordered pages, mixed binding, and invalid page indexes', async () => {
+  const root = await temporaryRoot()
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const manifest = makeManifest({
+    jobId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    sourceHash: 'a'.repeat(64),
+    targetLanguage: 'fr',
+    pageIds: ['page-1', 'page-2'],
+    provider: 'mock',
+    model: 'mock',
+    now: new Date('2026-07-30T09:00:00Z')
+  })
+  await store.writeManifest(manifest)
+
+  for (const pages of [
+    [
+      { ...manifest.pages[1], sourceHash: 'b'.repeat(64), sourcePageIndex: 1 },
+      { ...manifest.pages[0], sourceHash: 'b'.repeat(64), sourcePageIndex: 0 }
+    ],
+    [{ ...manifest.pages[0], sourceHash: 'b'.repeat(64), sourcePageIndex: 0 }, manifest.pages[1]],
+    [
+      { ...manifest.pages[0], sourceHash: 'b'.repeat(64), sourcePageIndex: -1 },
+      { ...manifest.pages[1], sourceHash: 'b'.repeat(64), sourcePageIndex: 1 }
+    ],
+    [
+      { ...manifest.pages[0], sourceHash: 'b'.repeat(64), sourcePageIndex: 0.5 },
+      { ...manifest.pages[1], sourceHash: 'b'.repeat(64), sourcePageIndex: 1 }
+    ]
+  ]) {
+    await assert.rejects(
+      store.writeManifest({ ...manifest, state: 'running', pages }),
+      /manifest|identity|index/
+    )
+  }
+})

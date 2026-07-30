@@ -62,7 +62,8 @@ const ISSUE_CODES = new Set<TranslationIssue['code']>([
   'font-fit',
   'possible-overlap',
   'possible-artwork-drift',
-  'modified-after-check'
+  'modified-after-check',
+  'provider-failure'
 ])
 const ONE_DAY_MS = 24 * 60 * 60 * 1000
 
@@ -118,6 +119,7 @@ function isPage(value: unknown): value is TranslationPageRecord {
     hasOnlyKeys(value, [
       'pageId',
       'sourceHash',
+      'sourcePageIndex',
       'requestHash',
       'responseHash',
       'candidateHash',
@@ -126,6 +128,10 @@ function isPage(value: unknown): value is TranslationPageRecord {
     ]) &&
     typeof value.pageId === 'string' &&
     isHash(value.sourceHash) &&
+    (value.sourcePageIndex === undefined ||
+      (typeof value.sourcePageIndex === 'number' &&
+        Number.isInteger(value.sourcePageIndex) &&
+        value.sourcePageIndex >= 0)) &&
     (value.requestHash === undefined || isHash(value.requestHash)) &&
     (value.responseHash === undefined || isHash(value.responseHash)) &&
     (value.candidateHash === undefined || isHash(value.candidateHash)) &&
@@ -174,6 +180,11 @@ function assertManifest(value: unknown): asserts value is TranslationJobManifest
     (guarantees.linguistic !== 'not-reviewed' && guarantees.linguistic !== 'human-reviewed') ||
     !Array.isArray(value.pages) ||
     !value.pages.every(isPage) ||
+    new Set(value.pages.map((page) => page.pageId)).size !== value.pages.length ||
+    !(
+      value.pages.every((page) => page.sourcePageIndex === undefined) ||
+      value.pages.every((page) => page.sourcePageIndex !== undefined)
+    ) ||
     (value.exportHash !== undefined && !isHash(value.exportHash))
   ) {
     throw new Error('invalid translation job manifest')
@@ -317,6 +328,42 @@ export function createTranslationJobStore(
       replacement.sourceHash !== existing.sourceHash
     ) {
       throw new Error('immutable translation job identity cannot be changed')
+    }
+
+    if (
+      replacement.pages.length !== existing.pages.length ||
+      replacement.pages.some((page, index) => page.pageId !== existing.pages[index].pageId)
+    ) {
+      throw new Error('immutable translation page identity cannot be changed')
+    }
+
+    const existingIsBound = existing.pages.every((page) => page.sourcePageIndex !== undefined)
+    const replacementIsBound = replacement.pages.every((page) => page.sourcePageIndex !== undefined)
+    if (existingIsBound) {
+      if (
+        !replacementIsBound ||
+        replacement.pages.some(
+          (page, index) =>
+            page.sourceHash !== existing.pages[index].sourceHash ||
+            page.sourcePageIndex !== existing.pages[index].sourcePageIndex
+        )
+      ) {
+        throw new Error('immutable translation page identity cannot be changed')
+      }
+      return
+    }
+
+    if (replacementIsBound) {
+      if (existing.state !== 'preflight') {
+        throw new Error('translation page identity may only bind from preflight')
+      }
+      return
+    }
+
+    if (
+      replacement.pages.some((page, index) => page.sourceHash !== existing.pages[index].sourceHash)
+    ) {
+      throw new Error('immutable translation page identity cannot be changed')
     }
   }
 

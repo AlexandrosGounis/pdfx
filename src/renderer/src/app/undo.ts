@@ -7,7 +7,8 @@ export const ACTIONS = {
   MARK: 'mark',
   MOVE_PAGE: 'move-page',
   ELEMENT: 'element',
-  PAGE_SOURCE: 'page-source'
+  PAGE_SOURCE: 'page-source',
+  PAGE_SOURCE_BATCH: 'page-source-batch'
 } as const
 
 export interface PagePlacement {
@@ -63,13 +64,28 @@ export interface PageSourceSwap {
   pageIndex: number
 }
 
+export interface PageSourceBatchSwap extends PageSourceSwap {
+  pageId: string
+}
+
 export type PageSourceUndoEntry = {
   action: typeof ACTIONS.PAGE_SOURCE
   value: string
   payload: { pageId: string; before: PageSourceSwap; after: PageSourceSwap }
 }
 
-export type UndoEntry = MarkUndoEntry | MovePageUndoEntry | ElementUndoEntry | PageSourceUndoEntry
+export type PageSourceBatchUndoEntry = {
+  action: typeof ACTIONS.PAGE_SOURCE_BATCH
+  value: 'batch'
+  payload: { before: PageSourceBatchSwap[]; after: PageSourceBatchSwap[] }
+}
+
+export type UndoEntry =
+  | MarkUndoEntry
+  | MovePageUndoEntry
+  | ElementUndoEntry
+  | PageSourceUndoEntry
+  | PageSourceBatchUndoEntry
 
 const UNDO_CAP = 30
 
