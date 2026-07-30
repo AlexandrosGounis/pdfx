@@ -183,10 +183,9 @@ function findSupportedPage(plan: TranslationDocumentPlan, pageId: string) {
 
 function canonicalPageRequest(plan: TranslationDocumentPlan, pageId: string): string {
   const page = findSupportedPage(plan, pageId)
-  const pageSource = page.segments
+  const pageProtectedTokens = page.segments
     .filter((segment) => segment.text.trim().length > 0)
-    .map((segment) => segment.text)
-    .join(' ')
+    .flatMap((segment) => extractCriticalTokens(segment.text))
   const request: CanonicalPageRequest = {
     schema: 1,
     task: 'translate-page',
@@ -199,7 +198,7 @@ function canonicalPageRequest(plan: TranslationDocumentPlan, pageId: string): st
     context: {
       sourceHash: plan.sourceHash,
       targetLanguage: plan.targetLanguage,
-      protectedTokens: extractCriticalTokens(pageSource),
+      protectedTokens: pageProtectedTokens,
       repeatedTerms: [...plan.repeatedTerms]
     },
     page: {

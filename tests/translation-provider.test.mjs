@@ -226,6 +226,53 @@ test('each page request protects only its own critical tokens while keeping docu
   assert.notEqual(first.requestHash, second.requestHash)
 })
 
+test('page token extraction never fabricates percentages or citations across segment boundaries', async () => {
+  const sourcePlan = {
+    sourceHash: 'c'.repeat(64),
+    targetLanguage: 'fr',
+    protectedTokens: ['5%', '[12]'],
+    repeatedTerms: [],
+    pages: [
+      {
+        pageId: 'percentage',
+        kind: 'text-native',
+        segments: [segment('Dose 5', 0), segment('   ', 1), segment('% massique', 2)]
+      },
+      {
+        pageId: 'citation',
+        kind: 'text-native',
+        segments: [segment('Voir [', 0), segment('12]', 1)]
+      }
+    ]
+  }
+  const requests = new Map()
+  const { instance } = translator({
+    generateObject: async ({ prompt }) => {
+      const request = JSON.parse(prompt)
+      requests.set(request.page.pageId, request)
+      return {
+        replacements: request.page.segments
+          .filter(({ text }) => text.trim().length > 0)
+          .map(({ segment: index }) => ({ segment: index, text: `Translated ${index}` }))
+      }
+    }
+  })
+
+  await instance.translatePage(sourcePlan, 'percentage', new AbortController().signal)
+  await instance.translatePage(sourcePlan, 'citation', new AbortController().signal)
+
+  assert.deepEqual(
+    {
+      citation: requests.get('citation').context.protectedTokens,
+      percentage: requests.get('percentage').context.protectedTokens
+    },
+    {
+      citation: ['12'],
+      percentage: ['5']
+    }
+  )
+})
+
 test('HTTP 429 and 5xx retry with deterministic backoff for at most three total attempts', async () => {
   for (const statusCode of [429, 500, 503]) {
     let attempts = 0
