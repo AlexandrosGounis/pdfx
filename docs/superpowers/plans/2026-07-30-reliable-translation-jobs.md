@@ -367,8 +367,9 @@ Reject job IDs and hashes that do not match `/^[a-f0-9-]{16,64}$/`.
 Incomplete jobs expire 24 hours after `createdAt`. Apply or cancel immediately deletes every
 source, candidate, and provider-response artifact. After apply, retain only the lightweight
 manifest until a successful export records `exportHash`, then delete it; if no export occurs, the
-manifest expires 24 hours after `createdAt`. Never persist raster QA images. Persist issue metrics
-and cropped coordinates, not page screenshots.
+manifest expires 24 hours after `createdAt`. Never persist raster QA images or crop pixels. The
+MVP persists only the `TranslationIssue` summary supported by the manifest; scalar raster metrics
+and normalized crop coordinates remain job-local in memory.
 
 - [ ] **Step 5: Expose narrow preload methods**
 
@@ -607,8 +608,8 @@ precision is measured.
 
 Render source and candidate at a fixed 144 DPI. Mask the union of source and candidate text
 rectangles with a two-pixel bleed. Record changed-pixel ratio and mean RGB delta outside the mask
-as `possible-artwork-drift`; never block the MVP on this metric. Keep only metrics and issue crops
-in memory, not full rendered pages.
+as `possible-artwork-drift`; never block the MVP on this metric. Keep scalar metrics and normalized
+issue-crop coordinates in memory only; do not retain crop pixels or full rendered pages.
 
 - [ ] **Step 5: Calibrate against the corpus**
 
