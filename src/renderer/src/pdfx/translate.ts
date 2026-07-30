@@ -7,6 +7,7 @@ import { buildRedactedSourcePage } from './redact'
 import type { RemovedGlyphInfo } from './redact/scrub'
 import { normalizeRotation, visualPointToUser, visualRectToUser } from './redact/geometry'
 import { createFontPicker } from './translate-fonts'
+import type { PickedFont } from './translate-fonts'
 import {
   CHAIN_GAP_MAX_EM,
   breaksPositionChain,
@@ -18,7 +19,7 @@ import type { FitContext, FitInput, FittedSegment } from './translate-fit'
 import { buildOccupancy } from './translate-occupancy'
 import { buildSampler } from './translate-sample'
 import type { PageSampler } from './translate-sample'
-import { extractPageFontFiles } from './source-fonts'
+import { extractPageFontFiles, normalizeFontName } from './source-fonts'
 
 // Used only when the page cannot be sampled at all; a sampled background is always preferred.
 const COVER_FALLBACK = rgb(1, 1, 1)
@@ -160,6 +161,20 @@ function nextReplacedStarts(inputs: FitInput[], page: PDFPage): Map<number, numb
 export interface RewriteOptions {
   coverOnly?: boolean
 }
+
+/**
+ * Everything that decides which font a segment gets: the source face it came from, plus the
+ * style flags the substitution ladder keys on. Subset tags are normalized away so two subsets
+ * of one face count as the same group.
+ */
+const styleFontKey = (s: PageSegment): string =>
+  [
+    normalizeFontName(s.fontName),
+    s.family,
+    s.bold ? 'b' : '',
+    s.italic ? 'i' : '',
+    s.condensed ? 'c' : ''
+  ].join('|')
 
 /**
  * Unchanged segments that share a line with a replacement. Translated text rarely has the
@@ -320,13 +335,34 @@ export async function rewritePageSegments(
     ? [...requested, ...lineFill.map((replacement) => ({ ...replacement, fixed: true }))]
     : requested
 
+  const drawable = toDraw.filter(({ text }) => text.trim().length > 0)
+  const groupedText = new Map<string, string>()
+
+  // Pick one font per style for all the text being CHANGED, rather than per segment. The
+  // source font is usually a subset carrying only the glyphs the original language needed,
+  // so a translated run keeps it or falls back depending on which accents that particular
+  // run happens to contain — the same paragraph then renders in two typefaces. Deciding
+  // over the whole group's text makes the choice uniform. Unchanged anchors are excluded:
+  // their own text is always covered, and they must keep the face the reader already sees.
+  const pickedForStyle = new Map<string, PickedFont>()
+  for (const { segment, text, fixed } of drawable) {
+    if (fixed) continue
+    const key = styleFontKey(segment)
+    const existing = groupedText.get(key)
+    groupedText.set(key, existing === undefined ? text : `${existing}${text}`)
+  }
+  for (const [key, text] of groupedText) {
+    const representative = drawable.find((d) => !d.fixed && styleFontKey(d.segment) === key)
+    if (representative) pickedForStyle.set(key, await picker.pick(representative.segment, text))
+  }
+
   const inputs: FitInput[] = []
-  for (const { segment, text, fixed } of toDraw) {
-    if (text.trim().length === 0) continue
+  for (const { segment, text, fixed } of drawable) {
+    const shared = fixed ? undefined : pickedForStyle.get(styleFontKey(segment))
     inputs.push({
       segment,
       text,
-      picked: await picker.pick(segment, text),
+      picked: shared ?? (await picker.pick(segment, text)),
       inkRect: visualRectToUser(segment.rect, box, rot),
       flowX: segment.baselineX * visualWidth,
       fixed
