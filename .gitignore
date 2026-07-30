@@ -5,6 +5,7 @@ out
 .DS_Store
 *.tsbuildinfo
 .smoke
+.worktrees/
 
 # Generated native build tree (node-gyp output; rebuilt by `yarn build:native` on postinstall).
 # Keeping it untracked avoids committing compiled binaries and leaking local absolute paths.

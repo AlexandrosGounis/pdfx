@@ -26,8 +26,9 @@ edits, but any later mutation invalidates the structural-check status for that p
   extracted. OCR pages are classified before provider calls and require a separate future plan.
 - Translation candidates stay outside the visible collection until an explicit atomic apply.
 - Network retries must never repeat a local mutation.
-- The job store is local-only, permission-restricted, and deleted after apply or cancel. Crash
-  recovery retains incomplete jobs for at most 24 hours.
+- The job store is local-only and permission-restricted. Apply or cancel deletes all source,
+  candidate, and provider-response artifacts immediately; a lightweight manifest may remain until
+  export provenance is recorded, for at most 24 hours.
 - Raster comparison is advisory until corpus measurements justify a blocking threshold.
 - Every new failure class adds a failing-then-passing regression test and updates
   `docs/translation-regression-policy.md`.
@@ -45,6 +46,8 @@ objections:
 - The regression corpus moved to Task 1 so it calibrates QA architecture.
 - Raster comparison is advisory until measured; deterministic structural failures are blocking.
 - Text-native preflight prevents unsupported scans from failing after provider calls have begun.
+- OCR pages are classified for an honest preflight but cannot enter a translation job in this
+  MVP.
 - Any later page mutation invalidates the report unless QA is rerun.
 - Export reports are bound to the exact exported byte hash.
 
@@ -316,7 +319,8 @@ git commit -m "feat(translate): define durable job contracts"
   - `translation-job:read-artifact`
   - `translation-job:list-recoverable`
   - `translation-job:delete`
-- Artifacts are addressed as `<jobId>/<sha256>.pdf`; manifests are `<jobId>/manifest.json`.
+- Artifacts are addressed as `<jobId>/<sha256>.<kind>` where `kind` is one of `source.pdf`,
+  `candidate.pdf`, or `response.json`; manifests are `<jobId>/manifest.json`.
 
 - [ ] **Step 1: Write a store test using a temporary root**
 
@@ -360,10 +364,11 @@ Reject job IDs and hashes that do not match `/^[a-f0-9-]{16,64}$/`.
 
 - [ ] **Step 4: Enforce retention and cleanup**
 
-Incomplete jobs expire 24 hours after `createdAt`. Applied and cancelled jobs are deleted
-immediately after their report has been returned to the renderer. Store source and candidate PDF
-bytes only; never persist raster QA images. Persist issue metrics and cropped coordinates, not
-page screenshots.
+Incomplete jobs expire 24 hours after `createdAt`. Apply or cancel immediately deletes every
+source, candidate, and provider-response artifact. After apply, retain only the lightweight
+manifest until a successful export records `exportHash`, then delete it; if no export occurs, the
+manifest expires 24 hours after `createdAt`. Never persist raster QA images. Persist issue metrics
+and cropped coordinates, not page screenshots.
 
 - [ ] **Step 5: Expose narrow preload methods**
 
@@ -414,7 +419,8 @@ export interface TranslationDocumentPlan {
 
 Assert that a page with extracted segments is `text-native`, a page with no extracted segments
 but available OCR words is `ocr-review`, and an unreadable page is `unsupported`. Assert that no
-provider callback is invoked when any selected page is unsupported.
+provider callback is invoked when any selected page is `ocr-review` or `unsupported`; both classes
+are excluded from the MVP translation job.
 
 - [ ] **Step 2: Write preservation-token tests**
 
