@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { createServer } from 'vite'
+import { accentFallbackFace } from './helpers/translation-fixtures.mjs'
 
 let server
 let fontProgramCovers
@@ -20,19 +21,13 @@ after(async () => {
 })
 
 test('rejects a font whose cmap points to an empty glyph outline', () => {
-  const face = {
-    hasGlyphForCodePoint: () => true,
-    glyphForCodePoint: () => ({ bbox: { width: 0, height: 0 } })
-  }
+  const face = accentFallbackFace()
 
   assert.equal(fontProgramCovers(face, 'débridement'), false)
 })
 
 test('accepts empty glyph outlines only for whitespace', () => {
-  const face = {
-    hasGlyphForCodePoint: () => true,
-    glyphForCodePoint: () => ({ bbox: { width: 0, height: 0 } })
-  }
+  const face = accentFallbackFace()
 
   assert.equal(fontProgramCovers(face, ' \n\t'), true)
 })

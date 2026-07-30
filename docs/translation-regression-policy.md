@@ -4,6 +4,11 @@ This file records failure classes that PDFx must not reintroduce. It is a living
 new translation or rendering defect must add a focused automated regression test and, when it
 represents a new class of failure, a new invariant here.
 
+## Corpus calibration gate
+
+Architecture and QA thresholds must be calibrated against the failing and corrected outputs of
+the headless translation regression corpus before they become blocking.
+
 ## Permanent invariants
 
 - Reflow every segment on a translated multi-segment line. Do not leave unchanged neighbours at

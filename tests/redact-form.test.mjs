@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import { after, before, test } from 'node:test'
-import fontkit from '@pdf-lib/fontkit'
-import { PDFDocument, PDFName } from 'pdf-lib'
 import { createServer } from 'vite'
+import { buildFormArtworkFixture } from './helpers/translation-fixtures.mjs'
 
 let server
 let buildRedactedSourcePage
@@ -23,55 +21,6 @@ before(async () => {
 after(async () => {
   await server?.close()
 })
-
-async function formTextFixture({
-  directTextBefore = false,
-  trailingPageSizedDecoration = false
-} = {}) {
-  const doc = await PDFDocument.create()
-  doc.registerFontkit(fontkit)
-  const page = doc.addPage([200, 200])
-  const font = await doc.embedFont(fs.readFileSync('resources/pdf/DejaVuSans.ttf'))
-  const context = doc.context
-  const formResources = context.obj({
-    Font: { [font.name]: font.ref }
-  })
-  const form = context.flateStream(`BT /${font.name} 20 Tf 10 20 Td (SECRET) Tj ET`, {
-    Type: 'XObject',
-    Subtype: 'Form',
-    FormType: 1,
-    BBox: [0, 0, 120, 50],
-    Resources: formResources
-  })
-  const formRef = context.register(form)
-  const decoration = context.flateStream('q 1 0 0 1 190 0 cm 0 0 10 200 re 0.5 g f Q', {
-    Type: 'XObject',
-    Subtype: 'Form',
-    FormType: 1,
-    // Some authoring tools use the whole page as the form BBox even when the actual
-    // decoration only paints a narrow strip at the edge.
-    BBox: [0, 0, 200, 200],
-    Resources: context.obj({})
-  })
-  const decorationRef = context.register(decoration)
-  page.node.set(
-    PDFName.of('Resources'),
-    context.obj({
-      Font: { [font.name]: font.ref },
-      XObject: { Fm0: formRef, Decoration: decorationRef }
-    })
-  )
-  page.node.addContentStream(
-    context.register(
-      context.flateStream(
-        (directTextBefore ? `BT /${font.name} 20 Tf 30 120 Td (FIRST) Tj ET ` : '') +
-          'q 1 0 0 1 20 100 cm /Fm0 Do Q' +
-          (trailingPageSizedDecoration ? ' /Decoration Do' : '')
-      )
-    )
-  )
-  return doc.save()
-}
 
 async function scrubFixture(bytes) {
   const removed = []
@@ -106,17 +55,17 @@ async function scrubFixture(bytes) {
 }
 
 test('repaint scrubs text drawn inside a placed Form XObject', async () => {
-  assert.equal(await scrubFixture(await formTextFixture()), '')
+  assert.equal(await scrubFixture(await buildFormArtworkFixture()), '')
 })
 
 test('repaint descends into a Form XObject painted after another removed text run', async () => {
-  assert.equal(await scrubFixture(await formTextFixture({ directTextBefore: true })), '')
+  assert.equal(await scrubFixture(await buildFormArtworkFixture({ directTextBefore: true })), '')
 })
 
 test('repaint keeps an inspected decoration whose oversized Form BBox overlaps removed text', async () => {
   assert.equal(
     await scrubFixture(
-      await formTextFixture({
+      await buildFormArtworkFixture({
         directTextBefore: true,
         trailingPageSizedDecoration: true
       })
