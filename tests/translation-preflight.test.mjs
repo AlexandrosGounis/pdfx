@@ -137,6 +137,14 @@ test('ambiguous three-digit groups preserve their decimal or thousands separator
   ])
 })
 
+test('three-digit fractions with a zero integer normalize decimal punctuation', () => {
+  assert.deepEqual(
+    compareCriticalTokens('Dose 0.125 mg and -0.125 mg', 'Dose 0,125 mg et -0,125 mg'),
+    []
+  )
+  assert.deepEqual(compareCriticalTokens('Dose 0.125% and -0.125%', 'Dose 0,125 % et -0,125 %'), [])
+})
+
 test('a missing repeated citation blocks the candidate', () => {
   assert.deepEqual(compareCriticalTokens('Refs 5, 5', 'Réf. 5'), [
     { token: '5', expected: 2, actual: 1 }

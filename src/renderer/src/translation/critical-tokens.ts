@@ -9,7 +9,9 @@ const CRITICAL_TOKEN_PATTERN =
 
 function normalizeNumericToken(token: string): string {
   const decimal = /^([+-]?\d+)([.,])(\d+)$/u.exec(token)
-  if (!decimal || decimal[3].length === 3) return token
+  if (!decimal) return token
+  const zeroInteger = /^[+-]?0+$/u.test(decimal[1])
+  if (decimal[3].length === 3 && !zeroInteger) return token
   return `${decimal[1]}.${decimal[3]}`
 }
 
