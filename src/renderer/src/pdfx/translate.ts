@@ -182,15 +182,52 @@ const styleFontKey = (s: PageSegment): string =>
  * span) would keep its old x and leave a hole or collide. Redrawing the whole line lets the
  * segments chain along the new widths instead.
  */
-function lineFillReplacements(
+export function lineFillReplacements(
   replacements: SegmentReplacement[],
-  allSegments: PageSegment[]
+  allSegments: PageSegment[],
+  visualWidth: number
 ): SegmentReplacement[] {
   const lines = new Set(replacements.map((r) => r.segment.line))
   const replaced = new Set(replacements.map((r) => r.segment.index))
-  return allSegments
+  const fill = allSegments
     .filter((s) => lines.has(s.line) && !replaced.has(s.index) && s.text.trim().length > 0)
     .map((segment) => ({ segment, text: segment.text }))
+
+  const included = new Set(fill.map((r) => r.segment.index))
+  for (const candidate of allSegments) {
+    if (
+      replaced.has(candidate.index) ||
+      included.has(candidate.index) ||
+      !/^(?:\d+|[*†‡]+)$/u.test(candidate.text.trim())
+    ) {
+      continue
+    }
+    const anchor = replacements
+      .map((r) => r.segment)
+      .filter((segment) => {
+        if (segment.block !== candidate.block || candidate.fontSize > 0.75 * segment.fontSize) {
+          return false
+        }
+        const anchorEnd = segment.baselineX + segment.widthPts / visualWidth
+        const horizontalGap = Math.abs(candidate.baselineX - anchorEnd) * visualWidth
+        const verticalOverlap =
+          Math.min(segment.rect.y + segment.rect.h, candidate.rect.y + candidate.rect.h) -
+          Math.max(segment.rect.y, candidate.rect.y)
+        return horizontalGap <= 0.35 * segment.fontSize && verticalOverlap > 0
+      })
+      .sort((a, b) => {
+        const aEnd = a.baselineX + a.widthPts / visualWidth
+        const bEnd = b.baselineX + b.widthPts / visualWidth
+        return Math.abs(candidate.baselineX - aEnd) - Math.abs(candidate.baselineX - bEnd)
+      })[0]
+    if (!anchor) continue
+    fill.push({
+      segment: { ...candidate, line: anchor.line },
+      text: candidate.text
+    })
+    included.add(candidate.index)
+  }
+  return fill
 }
 
 /**
@@ -308,7 +345,7 @@ export async function rewritePageSegments(
   options: RewriteOptions = {}
 ): Promise<Uint8Array> {
   const coverOnly = options.coverOnly === true
-  const lineFill = coverOnly ? [] : lineFillReplacements(replacements, allSegments)
+  const lineFill = coverOnly ? [] : lineFillReplacements(replacements, allSegments, entry.width)
   const { doc, glyphs, bytes, sampler } = await scrubbedPageDoc(
     entry,
     replacements.map((r) => r.segment.rect),
