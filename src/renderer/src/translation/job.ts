@@ -10,12 +10,20 @@ import type {
 
 const SHA256 = /^[a-f0-9]{64}$/
 
+export interface ExpectedPageSource {
+  pageId: string
+  expectedRevision: string
+  expectedPageIndex: number
+}
+
 export interface TranslationJobDeps {
   translatePage(pageId: string, signal: AbortSignal): Promise<TranslatedPageResponse>
   buildCandidate(pageId: string, response: TranslatedPageResponse): Promise<CandidateResult>
   persist(manifest: TranslationJobManifest): Promise<void>
-  applyBatch(candidates: CandidateResult[]): Promise<void>
-  readCurrentPage(pageId: string): Promise<{ bytes: Uint8Array; pageIndex: number } | null>
+  applyBatch(candidates: CandidateResult[], expectedSources: ExpectedPageSource[]): Promise<void>
+  readCurrentPage(
+    pageId: string
+  ): Promise<{ bytes: Uint8Array; pageIndex: number; revision: string } | null>
   artifacts: {
     write(
       hash: string,
@@ -222,7 +230,9 @@ async function bindAndStageSources(
         pageIndex: current.pageIndex,
         hash: await sha256(bytes)
       })
+      signal.throwIfAborted()
     }
+    signal.throwIfAborted()
     manifest.pages = manifest.pages.map((page) => {
       const snapshot = firstSnapshots.get(page.pageId)
       if (!snapshot) throw new Error(`Missing source snapshot for page ${page.pageId}`)
@@ -233,9 +243,12 @@ async function bindAndStageSources(
       }
     })
     manifest.state = 'running'
+    signal.throwIfAborted()
     await persistTransition(manifest, deps, onChange)
   } else if (manifest.state !== 'running') {
+    signal.throwIfAborted()
     manifest.state = 'running'
+    signal.throwIfAborted()
     await persistTransition(manifest, deps, onChange)
   }
 
@@ -244,10 +257,13 @@ async function bindAndStageSources(
     let bytes = firstSnapshots.get(page.pageId)?.bytes
     if (!bytes) {
       const staged = await deps.artifacts.read(page.sourceHash, 'source.pdf')
+      signal.throwIfAborted()
       if (staged && (await sha256(staged)) === page.sourceHash) {
+        signal.throwIfAborted()
         continue
       }
       const current = await deps.readCurrentPage(page.pageId)
+      signal.throwIfAborted()
       if (
         !current ||
         current.pageIndex !== page.sourcePageIndex ||
@@ -269,6 +285,46 @@ async function bindAndStageSources(
       bytes = Uint8Array.from(current.bytes)
     }
     await deps.artifacts.write(page.sourceHash, 'source.pdf', bytes)
+    signal.throwIfAborted()
+  }
+  return true
+}
+
+async function recoverCorruptReadyManifest(
+  manifest: TranslationJobManifest,
+  deps: TranslationJobDeps,
+  signal: AbortSignal,
+  onChange: (manifest: TranslationJobManifest) => void
+): Promise<boolean> {
+  if (manifest.state !== 'ready') return false
+  for (let index = 0; index < manifest.pages.length; index++) {
+    signal.throwIfAborted()
+    const page = manifest.pages[index]
+    if (!page.candidateHash || page.issues.some(({ severity }) => severity === 'blocking')) {
+      throw new Error('Ready translation job requires QA before retry')
+    }
+    const bytes = await deps.artifacts.read(page.candidateHash, 'candidate.pdf')
+    signal.throwIfAborted()
+    if (bytes && (await candidateBlobMatchesHash(bytes, page.candidateHash))) {
+      signal.throwIfAborted()
+      continue
+    }
+    manifest.pages[index] = {
+      ...page,
+      state: 'failed',
+      issues: [
+        blockingIssue(
+          page.pageId,
+          'page-geometry',
+          'Staged candidate is missing or corrupt and must be rebuilt'
+        )
+      ]
+    }
+    manifest.state = 'failed'
+    manifest.guarantees = aggregateGuarantees(manifest.pages, false, manifest.guarantees.linguistic)
+    signal.throwIfAborted()
+    await persistTransition(manifest, deps, onChange)
+    return false
   }
   return true
 }
@@ -284,6 +340,9 @@ export async function runTranslationJob(
   }
   const manifest = cloneManifest(incoming)
   signal.throwIfAborted()
+  if (await recoverCorruptReadyManifest(manifest, deps, signal, onChange)) {
+    return cloneManifest(manifest)
+  }
   if (!(await bindAndStageSources(manifest, deps, signal, onChange))) {
     manifest.state = 'failed'
     await persistTransition(manifest, deps, onChange)
@@ -301,6 +360,7 @@ export async function runTranslationJob(
         stagedCandidate &&
         (await candidateBlobMatchesHash(stagedCandidate, page.candidateHash))
       ) {
+        signal.throwIfAborted()
         continue
       }
     }
@@ -311,6 +371,7 @@ export async function runTranslationJob(
         page,
         await deps.artifacts.read(page.responseHash, 'response.json')
       )
+      signal.throwIfAborted()
     }
 
     if (!response) {
@@ -337,6 +398,7 @@ export async function runTranslationJob(
         break
       }
       await deps.artifacts.write(response.responseHash, 'response.json', responseBytes)
+      signal.throwIfAborted()
     }
 
     page = {
@@ -348,6 +410,7 @@ export async function runTranslationJob(
       issues: []
     }
     manifest.pages[index] = page
+    signal.throwIfAborted()
     await persistTransition(manifest, deps, onChange)
 
     let candidate: CandidateResult
@@ -364,6 +427,7 @@ export async function runTranslationJob(
         (await candidateBlobMatchesHash(candidateBytes, candidate.hash))
       eligible =
         candidate.pageId === page.pageId && blobMatches && (await isCandidateEligible(candidate))
+      signal.throwIfAborted()
     } catch (error) {
       if (isAbortError(error, signal)) throw error
       await failPage(
@@ -383,6 +447,7 @@ export async function runTranslationJob(
 
     if (blobMatches) {
       await deps.artifacts.write(candidate.hash, 'candidate.pdf', candidateBytes)
+      signal.throwIfAborted()
     }
     if (!eligible) {
       const issues = candidate.issues.some(({ severity }) => severity === 'blocking')
@@ -406,6 +471,7 @@ export async function runTranslationJob(
         false,
         manifest.guarantees.linguistic
       )
+      signal.throwIfAborted()
       await persistTransition(manifest, deps, onChange)
       failed = true
       break
@@ -418,6 +484,7 @@ export async function runTranslationJob(
       issues: candidate.issues.map(cloneIssue)
     }
     manifest.guarantees = aggregateGuarantees(manifest.pages, false, manifest.guarantees.linguistic)
+    signal.throwIfAborted()
     await persistTransition(manifest, deps, onChange)
   }
 
@@ -428,6 +495,7 @@ export async function runTranslationJob(
     manifest.state === 'ready',
     manifest.guarantees.linguistic
   )
+  signal.throwIfAborted()
   await persistTransition(manifest, deps, onChange)
   return cloneManifest(manifest)
 }
@@ -460,11 +528,13 @@ export async function applyPreparedTranslationJob(
   const manifest = cloneManifest(incoming)
   if (
     manifest.state !== 'ready' ||
+    manifest.guarantees.pdfStructure !== 'passed' ||
     manifest.pages.some(
       (page) =>
         page.state !== 'candidate-ready' ||
         page.sourcePageIndex === undefined ||
         !page.candidateHash ||
+        page.issues.some(({ code }) => code === 'modified-after-check') ||
         page.issues.some(({ severity }) => severity === 'blocking')
     )
   ) {
@@ -472,23 +542,31 @@ export async function applyPreparedTranslationJob(
   }
 
   signal.throwIfAborted()
-  const candidates: CandidateResult[] = []
-  for (const page of manifest.pages) {
-    const bytes = await deps.artifacts.read(page.candidateHash as string, 'candidate.pdf')
-    if (!bytes || !(await candidateBlobMatchesHash(bytes, page.candidateHash as string))) {
-      throw new Error(`Staged candidate is missing or corrupt for page ${page.pageId}`)
-    }
-    candidates.push(candidateForApply(page, bytes, manifest.guarantees.linguistic))
-  }
-
   const identities: Array<'source' | 'candidate' | 'both' | 'stale'> = []
+  const expectedSources: ExpectedPageSource[] = []
   for (const page of manifest.pages) {
     const current = await deps.readCurrentPage(page.pageId)
+    signal.throwIfAborted()
     if (!current) {
       identities.push('stale')
       continue
     }
+    if (
+      typeof current.revision !== 'string' ||
+      current.revision.length === 0 ||
+      !Number.isInteger(current.pageIndex) ||
+      current.pageIndex < 0
+    ) {
+      identities.push('stale')
+      continue
+    }
     const hash = await sha256(current.bytes)
+    signal.throwIfAborted()
+    expectedSources.push({
+      pageId: page.pageId,
+      expectedRevision: current.revision,
+      expectedPageIndex: current.pageIndex
+    })
     const isSource = hash === page.sourceHash && current.pageIndex === page.sourcePageIndex
     const isCandidate = hash === page.candidateHash && current.pageIndex === 0
     if (isSource && isCandidate) {
@@ -515,7 +593,18 @@ export async function applyPreparedTranslationJob(
   // A page whose source and candidate hashes are identical is a no-op. It can
   // accompany either homogeneous state without creating a false mixed result.
   if (hasSource) {
-    await deps.applyBatch(candidates)
+    const candidates: CandidateResult[] = []
+    for (const page of manifest.pages) {
+      const bytes = await deps.artifacts.read(page.candidateHash as string, 'candidate.pdf')
+      signal.throwIfAborted()
+      if (!bytes || !(await candidateBlobMatchesHash(bytes, page.candidateHash as string))) {
+        throw new Error(`Staged candidate is missing or corrupt for page ${page.pageId}`)
+      }
+      signal.throwIfAborted()
+      candidates.push(candidateForApply(page, bytes, manifest.guarantees.linguistic))
+    }
+    signal.throwIfAborted()
+    await deps.applyBatch(candidates, expectedSources)
   }
 
   manifest.state = 'applied'
@@ -554,14 +643,19 @@ export function invalidateTranslationManifestForPages(
         ...page.issues,
         {
           code: 'modified-after-check',
-          severity: 'warning',
+          severity: 'blocking',
           pageId: page.pageId,
           message: 'Page content changed after structural translation checks'
         }
       ]
     }
   })
-  if (invalidated) manifest.guarantees.pdfStructure = 'not-checked'
+  if (invalidated) {
+    manifest.guarantees.pdfStructure = 'not-checked'
+    if (manifest.state === 'ready' || manifest.state === 'running') {
+      manifest.state = 'failed'
+    }
+  }
   return manifest
 }
 
@@ -571,8 +665,11 @@ export function createPageMutationChannel(): PageMutationChannel {
     emit(event) {
       const pageIds = [...new Set(event.pageIds)]
       if (pageIds.length === 0) return
-      const snapshot = { ...event, pageIds }
-      for (const listener of [...listeners]) listener(snapshot)
+      for (const listener of [...listeners]) {
+        const listenerPageIds = Object.freeze([...pageIds]) as unknown as string[]
+        const snapshot = Object.freeze({ ...event, pageIds: listenerPageIds })
+        listener(snapshot)
+      }
     },
     subscribe(listener) {
       listeners.add(listener)

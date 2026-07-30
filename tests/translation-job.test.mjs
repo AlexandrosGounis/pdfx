@@ -179,11 +179,16 @@ async function harness(pageIds = ['page-1', 'page-2', 'page-3']) {
   const persisted = []
   const changed = []
   const applied = []
+  const expectedBatches = []
 
   for (const [index, pageId] of pageIds.entries()) {
     const bytes = new Uint8Array([37, 80, 68, 70, index + 1, 10])
     sourceBytes.set(pageId, bytes)
-    current.set(pageId, { bytes: Uint8Array.from(bytes), pageIndex: index })
+    current.set(pageId, {
+      bytes: Uint8Array.from(bytes),
+      pageIndex: index,
+      revision: `source:${pageId}`
+    })
     candidates.set(pageId, await blankCandidate(pageId))
   }
 
@@ -200,15 +205,37 @@ async function harness(pageIds = ['page-1', 'page-2', 'page-3']) {
     async persist(value) {
       persisted.push(clone(value))
     },
-    async applyBatch(batch) {
+    async applyBatch(batch, expectedSources) {
+      expectedBatches.push(clone(expectedSources))
+      assert.deepEqual(
+        expectedSources,
+        batch.map(({ pageId }) => {
+          const value = current.get(pageId)
+          return {
+            pageId,
+            expectedRevision: value.revision,
+            expectedPageIndex: value.pageIndex
+          }
+        })
+      )
       applied.push(batch.map(({ pageId, hash }) => ({ pageId, hash })))
       for (const candidate of batch) {
-        current.set(candidate.pageId, { bytes: candidate.bytes, pageIndex: 0 })
+        current.set(candidate.pageId, {
+          bytes: candidate.bytes,
+          pageIndex: 0,
+          revision: `candidate:${candidate.hash}`
+        })
       }
     },
     async readCurrentPage(pageId) {
       const value = current.get(pageId)
-      return value ? { bytes: Uint8Array.from(value.bytes), pageIndex: value.pageIndex } : null
+      return value
+        ? {
+            bytes: Uint8Array.from(value.bytes),
+            pageIndex: value.pageIndex,
+            revision: value.revision
+          }
+        : null
     },
     artifacts: {
       async write(hash, kind, bytes) {
@@ -229,6 +256,7 @@ async function harness(pageIds = ['page-1', 'page-2', 'page-3']) {
     changed,
     current,
     deps,
+    expectedBatches,
     manifest,
     persisted,
     sourceBytes,
@@ -439,6 +467,42 @@ test('response staging failure stays recoverable and is not misreported as provi
   )
 })
 
+test('abort after response artifact write never persists translated', async () => {
+  const env = await harness(['page-1'])
+  const controller = new AbortController()
+  let enteredWrite
+  let releaseWrite
+  const entered = new Promise((resolve) => {
+    enteredWrite = resolve
+  })
+  const release = new Promise((resolve) => {
+    releaseWrite = resolve
+  })
+  const write = env.deps.artifacts.write
+  env.deps.artifacts.write = async (hash, kind, bytes) => {
+    if (kind === 'response.json') {
+      enteredWrite()
+      await release
+    }
+    return write(hash, kind, bytes)
+  }
+
+  const running = runTranslationJob(env.manifest, env.deps, controller.signal, env.onChange)
+  await entered
+  controller.abort(new DOMException('stop', 'AbortError'))
+  releaseWrite()
+
+  await assert.rejects(running, (error) => error?.name === 'AbortError')
+  assert.equal(
+    env.persisted.some(({ pages }) => pages[0].state === 'translated'),
+    false
+  )
+  assert.equal(
+    [...env.artifacts.keys()].some((key) => key.endsWith('.response.json')),
+    true
+  )
+})
+
 test('an ineligible or hash-mismatched candidate fails QA and is never ready', async () => {
   const env = await harness(['page-1'])
   const genuine = env.candidates.get('page-1')
@@ -497,6 +561,42 @@ test('candidate staging failure leaves the translated response recoverable witho
   assert.equal(env.persisted.at(-1).state, 'running')
   assert.equal(env.persisted.at(-1).pages[0].state, 'translated')
   assert.deepEqual(env.persisted.at(-1).pages[0].issues, [])
+})
+
+test('abort after candidate artifact write never persists candidate-ready', async () => {
+  const env = await harness(['page-1'])
+  const controller = new AbortController()
+  let enteredWrite
+  let releaseWrite
+  const entered = new Promise((resolve) => {
+    enteredWrite = resolve
+  })
+  const release = new Promise((resolve) => {
+    releaseWrite = resolve
+  })
+  const write = env.deps.artifacts.write
+  env.deps.artifacts.write = async (hash, kind, bytes) => {
+    if (kind === 'candidate.pdf') {
+      enteredWrite()
+      await release
+    }
+    return write(hash, kind, bytes)
+  }
+
+  const running = runTranslationJob(env.manifest, env.deps, controller.signal, env.onChange)
+  await entered
+  controller.abort(new DOMException('stop', 'AbortError'))
+  releaseWrite()
+
+  await assert.rejects(running, (error) => error?.name === 'AbortError')
+  assert.equal(
+    env.persisted.some(({ pages }) => pages[0].state === 'candidate-ready'),
+    false
+  )
+  assert.equal(
+    [...env.artifacts.keys()].some((key) => key.endsWith('.candidate.pdf')),
+    true
+  )
 })
 
 test('a corrupt staged candidate is rebuilt from the staged response', async () => {
@@ -564,13 +664,25 @@ test('apply rejects a corrupt candidate, stale source, mixed state, and wrong so
     if (scenario === 'corrupt') {
       env.artifacts.set(`${ready.pages[0].candidateHash}.candidate.pdf`, new Uint8Array([1, 2, 3]))
     } else if (scenario === 'stale') {
-      env.current.set('page-1', { bytes: new Uint8Array([9, 9]), pageIndex: 0 })
+      env.current.set('page-1', {
+        bytes: new Uint8Array([9, 9]),
+        pageIndex: 0,
+        revision: 'stale:page-1'
+      })
     } else if (scenario === 'mixed') {
       const candidate = env.candidates.get('page-1')
-      env.current.set('page-1', { bytes: candidate.bytes, pageIndex: 0 })
+      env.current.set('page-1', {
+        bytes: candidate.bytes,
+        pageIndex: 0,
+        revision: `candidate:${candidate.hash}`
+      })
     } else {
       const original = env.current.get('page-1')
-      env.current.set('page-1', { bytes: original.bytes, pageIndex: original.pageIndex + 1 })
+      env.current.set('page-1', {
+        bytes: original.bytes,
+        pageIndex: original.pageIndex + 1,
+        revision: 'source:page-1'
+      })
     }
 
     await assert.rejects(
@@ -620,6 +732,41 @@ test('retry after apply-visible persist failure finalizes without a second apply
   assert.equal(env.changed.length, 1)
 })
 
+test('ready manifest with deleted artifacts finalizes from current candidates without apply', async () => {
+  const env = await harness(['page-1', 'page-2'])
+  const ready = await runTranslationJob(
+    env.manifest,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+  for (const page of ready.pages) {
+    const candidate = env.candidates.get(page.pageId)
+    env.current.set(page.pageId, {
+      bytes: candidate.bytes,
+      pageIndex: 0,
+      revision: `candidate:${candidate.hash}`
+    })
+  }
+  env.artifacts.clear()
+  env.persisted.length = 0
+  env.changed.length = 0
+  env.applied.length = 0
+
+  const recovered = await applyPreparedTranslationJob(
+    ready,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+
+  assert.equal(recovered.state, 'applied')
+  assert.equal(env.persisted.length, 1)
+  assert.equal(env.persisted[0].state, 'applied')
+  assert.equal(env.applied.length, 0)
+  assert.equal(env.changed.length, 1)
+})
+
 test('persist retry stays idempotent when one accepted candidate is byte-identical to its source', async () => {
   const env = await harness(['page-1', 'page-2'])
   const ready = await runTranslationJob(
@@ -631,7 +778,11 @@ test('persist retry stays idempotent when one accepted candidate is byte-identic
   const noOpCandidate = env.candidates.get('page-1')
   ready.pages[0].sourceHash = noOpCandidate.hash
   ready.pages[0].sourcePageIndex = 0
-  env.current.set('page-1', { bytes: noOpCandidate.bytes, pageIndex: 0 })
+  env.current.set('page-1', {
+    bytes: noOpCandidate.bytes,
+    pageIndex: 0,
+    revision: 'source:page-1'
+  })
   let failAppliedPersist = true
   const persist = env.deps.persist
   env.deps.persist = async (value) => {
@@ -721,21 +872,53 @@ test('an abort during provider work leaves the persisted job running and recover
 test('the same source PDF hash with a different page index is not the same frozen page', async () => {
   const env = await harness(['page-1', 'page-2'])
   const shared = new Uint8Array([37, 80, 68, 70, 7])
-  env.current.set('page-1', { bytes: shared, pageIndex: 0 })
-  env.current.set('page-2', { bytes: shared, pageIndex: 1 })
+  env.current.set('page-1', { bytes: shared, pageIndex: 0, revision: 'source:page-1' })
+  env.current.set('page-2', { bytes: shared, pageIndex: 1, revision: 'source:page-2' })
   const ready = await runTranslationJob(
     env.manifest,
     env.deps,
     new AbortController().signal,
     env.onChange
   )
-  env.current.set('page-2', { bytes: shared, pageIndex: 0 })
+  env.current.set('page-2', { bytes: shared, pageIndex: 0, revision: 'source:page-2' })
 
   await assert.rejects(
     applyPreparedTranslationJob(ready, env.deps, new AbortController().signal, env.onChange),
     /source|identity|stale/i
   )
   assert.deepEqual(env.applied, [])
+})
+
+test('apply passes runtime revisions and a CAS rejection leaves the collection untouched', async () => {
+  const env = await harness(['page-1', 'page-2'])
+  const ready = await runTranslationJob(
+    env.manifest,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+  const currentBefore = clone([...env.current])
+  env.applied.length = 0
+  env.deps.applyBatch = async (_batch, expectedSources) => {
+    env.current.get('page-1').revision = 'external:page-1'
+    const changed = expectedSources.some(({ pageId, expectedRevision, expectedPageIndex }) => {
+      const current = env.current.get(pageId)
+      return current.revision !== expectedRevision || current.pageIndex !== expectedPageIndex
+    })
+    if (changed) throw new Error('page source compare-and-swap failed')
+    assert.fail('CAS must reject changed revision')
+  }
+
+  await assert.rejects(
+    applyPreparedTranslationJob(ready, env.deps, new AbortController().signal, env.onChange),
+    /compare-and-swap/
+  )
+
+  assert.deepEqual(env.applied, [])
+  assert.deepEqual(
+    [...env.current].map(([pageId, value]) => [pageId, value.bytes, value.pageIndex]),
+    currentBefore.map(([pageId, value]) => [pageId, value.bytes, value.pageIndex])
+  )
 })
 
 function fakeSource(id, byte) {
@@ -864,6 +1047,49 @@ test('translation apply can explicitly suppress mutation events but its later un
   assert.deepEqual(events[0].pageIds, ['page-1'])
 })
 
+test('batch source CAS validates revisions before undo or state mutation', () => {
+  let docs = docsFixture()
+  const sourceSnapshot = docs[0].pages.map((page) => ({
+    pageId: page.id,
+    expectedRevision: page.source.id,
+    expectedPageIndex: page.pageIndex
+  }))
+  const replacements = [
+    { pageId: 'page-1', source: fakeSource('candidate-1', 7), pageIndex: 0 },
+    { pageId: 'page-2', source: fakeSource('candidate-2', 8), pageIndex: 0 }
+  ]
+  docs = [
+    {
+      ...docs[0],
+      pages: docs[0].pages.map((page) =>
+        page.id === 'page-1' ? { ...page, source: fakeSource('external-revision', 9) } : page
+      )
+    }
+  ]
+  let undoCount = 0
+  let stateCount = 0
+
+  assert.throws(
+    () =>
+      replacePageSourcesAtomically(
+        docs,
+        replacements,
+        () => {
+          undoCount += 1
+        },
+        () => {
+          stateCount += 1
+        },
+        undefined,
+        { expectedSources: sourceSnapshot }
+      ),
+    /compare-and-swap/
+  )
+  assert.equal(undoCount, 0)
+  assert.equal(stateCount, 0)
+  assert.equal(docs[0].pages[0].source.id, 'external-revision')
+})
+
 test('chat, manual, form, undo, and redo invalidation is irreversible and deduplicated', () => {
   const manifest = makeManifest({
     jobId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
@@ -899,4 +1125,48 @@ test('chat, manual, form, undo, and redo invalidation is irreversible and dedupl
   const snapshot = current
   channel.emit({ pageIds: ['page-1'], origin: 'manual' })
   assert.strictEqual(current, snapshot)
+})
+
+test('modified-after-check is blocking and prevents apply until QA is rerun', async () => {
+  const env = await harness(['page-1'])
+  const ready = await runTranslationJob(
+    env.manifest,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+  const invalidated = invalidateTranslationManifestForPages(ready, ['page-1'])
+
+  assert.equal(invalidated.state, 'failed')
+  assert.equal(invalidated.guarantees.pdfStructure, 'not-checked')
+  assert.equal(
+    invalidated.pages[0].issues.find(({ code }) => code === 'modified-after-check').severity,
+    'blocking'
+  )
+  await assert.rejects(
+    applyPreparedTranslationJob(invalidated, env.deps, new AbortController().signal, env.onChange),
+    /not ready|structural|modified/i
+  )
+  assert.deepEqual(env.applied, [])
+})
+
+test('each mutation listener receives its own frozen event snapshot', () => {
+  const channel = createPageMutationChannel()
+  let firstEvent
+  let secondEvent
+  channel.subscribe((event) => {
+    firstEvent = event
+    assert.equal(Object.isFrozen(event), true)
+    assert.equal(Object.isFrozen(event.pageIds), true)
+    assert.throws(() => event.pageIds.push('page-2'), TypeError)
+  })
+  channel.subscribe((event) => {
+    secondEvent = event
+  })
+
+  channel.emit({ pageIds: ['page-1'], origin: 'manual' })
+
+  assert.notStrictEqual(firstEvent, secondEvent)
+  assert.notStrictEqual(firstEvent.pageIds, secondEvent.pageIds)
+  assert.deepEqual(secondEvent, { pageIds: ['page-1'], origin: 'manual' })
 })

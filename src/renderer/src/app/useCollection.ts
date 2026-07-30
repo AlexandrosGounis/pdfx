@@ -14,11 +14,16 @@ import type {
 import type { SelectedTarget } from './selection'
 import type { PageRef } from './types'
 import type { DocEntry, PageEntry, PdfSource } from '../types'
-import type { PageMutationChannel, PageMutationOrigin } from '../translation/job'
+import type {
+  ExpectedPageSource,
+  PageMutationChannel,
+  PageMutationOrigin
+} from '../translation/job'
 
 export interface ReplacePageSourcesOptions {
   emitMutation?: boolean
   origin?: PageMutationOrigin
+  expectedSources?: readonly ExpectedPageSource[]
 }
 
 function swappedDocs(docs: DocEntry[], swaps: readonly PageSourceBatchSwap[]): DocEntry[] {
@@ -59,6 +64,37 @@ function validateBatch(
   })
 }
 
+function validateExpectedSources(
+  docs: readonly DocEntry[],
+  replacements: readonly PageSourceBatchSwap[],
+  expectedSources: readonly ExpectedPageSource[] | undefined
+): void {
+  if (!expectedSources) return
+  if (expectedSources.length !== replacements.length) {
+    throw new Error('Page source compare-and-swap does not cover the complete batch')
+  }
+  const expectedByPageId = new Map<string, ExpectedPageSource>()
+  for (const expected of expectedSources) {
+    if (expectedByPageId.has(expected.pageId)) {
+      throw new Error(`Page source compare-and-swap duplicates page ${expected.pageId}`)
+    }
+    expectedByPageId.set(expected.pageId, expected)
+  }
+  const pages = new Map(docs.flatMap((doc) => doc.pages).map((page) => [page.id, page]))
+  for (const replacement of replacements) {
+    const expected = expectedByPageId.get(replacement.pageId)
+    const current = pages.get(replacement.pageId)
+    if (
+      !expected ||
+      !current ||
+      current.source.id !== expected.expectedRevision ||
+      current.pageIndex !== expected.expectedPageIndex
+    ) {
+      throw new Error(`Page source compare-and-swap failed for page ${replacement.pageId}`)
+    }
+  }
+}
+
 export function replacePageSourcesAtomically(
   docs: DocEntry[],
   replacements: readonly PageSourceBatchSwap[],
@@ -68,6 +104,7 @@ export function replacePageSourcesAtomically(
   options: ReplacePageSourcesOptions = {}
 ): PageSourceBatchUndoEntry {
   const after = validateBatch(docs, replacements)
+  validateExpectedSources(docs, after, options.expectedSources)
   const pages = new Map(docs.flatMap((doc) => doc.pages).map((page) => [page.id, page]))
   const before = after.map(({ pageId }) => {
     const page = pages.get(pageId) as PageEntry

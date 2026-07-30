@@ -46,6 +46,58 @@ function manifestAt(jobId, createdAt = '2026-07-30T09:00:00Z') {
   })
 }
 
+function boundRunning(manifest) {
+  return {
+    ...manifest,
+    state: 'running',
+    pages: manifest.pages.map((page, sourcePageIndex) => ({
+      ...page,
+      sourceHash: 'b'.repeat(64),
+      sourcePageIndex
+    }))
+  }
+}
+
+function readyManifest(running) {
+  return {
+    ...running,
+    state: 'ready',
+    guarantees: {
+      ...running.guarantees,
+      pdfStructure: 'passed',
+      layout: 'passed'
+    },
+    pages: running.pages.map((page) => ({
+      ...page,
+      requestHash: 'c'.repeat(64),
+      responseHash: 'd'.repeat(64),
+      candidateHash: 'e'.repeat(64),
+      state: 'candidate-ready',
+      issues: []
+    }))
+  }
+}
+
+async function writeReady(store, preflight) {
+  const running = boundRunning(preflight)
+  const translated = {
+    ...running,
+    pages: running.pages.map((page) => ({
+      ...page,
+      requestHash: 'c'.repeat(64),
+      responseHash: 'd'.repeat(64),
+      state: 'translated'
+    }))
+  }
+  const ready = readyManifest(running)
+  await store.writeManifest(preflight)
+  await store.writeManifest(running)
+  await store.writeManifest(translated)
+  await store.writeManifest({ ...ready, state: 'running' })
+  await store.writeManifest(ready)
+  return { running, ready }
+}
+
 test('the job store survives recreation and keeps active jobs recoverable', async () => {
   const root = await temporaryRoot()
   const activeManifest = manifestAt('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
@@ -149,12 +201,21 @@ test('applied and cancelled jobs immediately discard every staged artifact', asy
       ['c'.repeat(64), 'candidate.pdf'],
       ['d'.repeat(64), 'response.json']
     ]
-    await store.writeManifest(manifest)
+    const ready = state === 'applied' ? (await writeReady(store, manifest)).ready : null
+    if (state === 'cancelled') await store.writeManifest(manifest)
     for (const [hash, kind] of artifacts) {
       await store.writeArtifact(jobId, hash, new Uint8Array([index + 1]), kind)
     }
 
-    await store.writeManifest({ ...manifest, state })
+    await store.writeManifest(
+      state === 'applied'
+        ? {
+            ...ready,
+            state: 'applied',
+            pages: ready.pages.map((page) => ({ ...page, state: 'accepted' }))
+          }
+        : { ...manifest, state }
+    )
 
     assert.equal((await store.readManifest(jobId)).state, state)
     for (const [hash, kind] of artifacts) {
@@ -189,13 +250,16 @@ test('recording an export hash removes the remaining lightweight manifest', asyn
   const root = await temporaryRoot()
   const manifest = manifestAt('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
   const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
-  await store.writeManifest({ ...manifest, state: 'applied' })
+  const { ready } = await writeReady(store, manifest)
+  const applied = {
+    ...ready,
+    state: 'applied',
+    pages: ready.pages.map((page) => ({ ...page, state: 'accepted' }))
+  }
+  await store.writeManifest(applied)
 
-  await assert.rejects(
-    store.writeManifest({ ...manifest, state: 'applied' }),
-    /terminal translation job cannot be changed/
-  )
-  await store.writeManifest({ ...manifest, state: 'applied', exportHash: 'e'.repeat(64) })
+  await assert.rejects(store.writeManifest(applied), /terminal translation job cannot be changed/)
+  await store.writeManifest({ ...applied, exportHash: 'e'.repeat(64) })
 
   assert.equal(await store.readManifest(manifest.jobId), null)
 })
@@ -336,4 +400,118 @@ test('source identity binding rejects reordered pages, mixed binding, and invali
       /manifest|identity|index/
     )
   }
+})
+
+test('ready to applied rejects non-accepted pages without deleting staged artifacts', async () => {
+  const root = await temporaryRoot()
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const preflight = manifestAt('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+  const running = boundRunning(preflight)
+  const { ready } = await writeReady(store, preflight)
+  await store.writeArtifact(
+    ready.jobId,
+    ready.pages[0].candidateHash,
+    new Uint8Array([1, 2, 3]),
+    'candidate.pdf'
+  )
+
+  await assert.rejects(
+    store.writeManifest({ ...ready, state: 'applied' }),
+    /accepted|coherent|transition/
+  )
+
+  assert.deepEqual(
+    await store.readArtifact(ready.jobId, ready.pages[0].candidateHash, 'candidate.pdf'),
+    new Uint8Array([1, 2, 3])
+  )
+})
+
+test('the store rejects ready to running regression and incoherent ready manifests', async () => {
+  const root = await temporaryRoot()
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const preflight = manifestAt('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+  const running = boundRunning(preflight)
+  const { ready } = await writeReady(store, preflight)
+
+  await assert.rejects(store.writeManifest(running), /regression|transition/)
+
+  const other = manifestAt('11111111-2222-4333-8444-555555555555')
+  await assert.rejects(
+    store.writeManifest({ ...other, state: 'ready' }),
+    /coherent|candidate-ready|structure/
+  )
+})
+
+test('the store enforces page transitions and accepts the complete happy-path FSM', async () => {
+  const root = await temporaryRoot()
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const preflight = manifestAt('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+  const running = boundRunning(preflight)
+  await store.writeManifest(preflight)
+
+  await assert.rejects(
+    store.writeManifest({
+      ...running,
+      pages: running.pages.map((page) => ({
+        ...page,
+        requestHash: 'c'.repeat(64),
+        responseHash: 'd'.repeat(64),
+        candidateHash: 'e'.repeat(64),
+        state: 'candidate-ready'
+      }))
+    }),
+    /page transition/
+  )
+
+  await store.writeManifest(running)
+  const translated = {
+    ...running,
+    pages: running.pages.map((page) => ({
+      ...page,
+      requestHash: 'c'.repeat(64),
+      responseHash: 'd'.repeat(64),
+      state: 'translated'
+    }))
+  }
+  await store.writeManifest(translated)
+  const candidateReady = readyManifest(running)
+  await store.writeManifest({ ...candidateReady, state: 'running' })
+  await store.writeManifest(candidateReady)
+  await store.writeManifest({
+    ...candidateReady,
+    state: 'applied',
+    pages: candidateReady.pages.map((page) => ({ ...page, state: 'accepted' }))
+  })
+
+  assert.equal((await store.readManifest(preflight.jobId)).state, 'applied')
+})
+
+test('a failed job may retry through running but cannot jump directly to ready', async () => {
+  const root = await temporaryRoot()
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const preflight = manifestAt('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+  const running = boundRunning(preflight)
+  const failed = {
+    ...running,
+    state: 'failed',
+    pages: running.pages.map((page) => ({
+      ...page,
+      state: 'failed',
+      issues: [
+        {
+          code: 'provider-failure',
+          severity: 'blocking',
+          pageId: page.pageId,
+          message: 'retry'
+        }
+      ]
+    }))
+  }
+  await store.writeManifest(preflight)
+  await store.writeManifest(running)
+  await store.writeManifest(failed)
+
+  await assert.rejects(store.writeManifest(readyManifest(running)), /transition/)
+  await store.writeManifest(running)
+  assert.equal((await store.readManifest(preflight.jobId)).state, 'running')
 })

@@ -54,6 +54,27 @@ const PAGE_STATES = new Set<TranslationPageRecord['state']>([
   'failed',
   'accepted'
 ])
+const JOB_TRANSITIONS: Record<
+  TranslationJobManifest['state'],
+  ReadonlySet<TranslationJobManifest['state']>
+> = {
+  preflight: new Set(['preflight', 'running', 'cancelled']),
+  running: new Set(['running', 'ready', 'failed', 'cancelled']),
+  ready: new Set(['ready', 'failed', 'applied', 'cancelled']),
+  failed: new Set(['failed', 'running', 'cancelled']),
+  applied: new Set(['applied']),
+  cancelled: new Set(['cancelled'])
+}
+const PAGE_TRANSITIONS: Record<
+  TranslationPageRecord['state'],
+  ReadonlySet<TranslationPageRecord['state']>
+> = {
+  pending: new Set(['pending', 'translated', 'failed']),
+  translated: new Set(['translated', 'candidate-ready', 'failed']),
+  'candidate-ready': new Set(['candidate-ready', 'failed', 'accepted']),
+  failed: new Set(['failed', 'pending', 'translated']),
+  accepted: new Set(['accepted'])
+}
 const ISSUE_CODES = new Set<TranslationIssue['code']>([
   'unsupported-page',
   'missing-token',
@@ -188,6 +209,77 @@ function assertManifest(value: unknown): asserts value is TranslationJobManifest
     (value.exportHash !== undefined && !isHash(value.exportHash))
   ) {
     throw new Error('invalid translation job manifest')
+  }
+
+  assertCoherentManifest(value as unknown as TranslationJobManifest)
+}
+
+function hasBlockingIssue(page: TranslationPageRecord): boolean {
+  return page.issues.some(({ severity }) => severity === 'blocking')
+}
+
+function assertCoherentManifest(manifest: TranslationJobManifest): void {
+  if (
+    manifest.pages.some((page) =>
+      page.issues.some(
+        (issue) =>
+          issue.pageId !== page.pageId ||
+          (issue.code === 'modified-after-check' && issue.severity !== 'blocking')
+      )
+    )
+  ) {
+    throw new Error('incoherent translation page issues')
+  }
+
+  for (const page of manifest.pages) {
+    if (
+      page.state === 'translated' &&
+      (!page.requestHash || !page.responseHash || page.candidateHash)
+    ) {
+      throw new Error('incoherent translated page state')
+    }
+    if (
+      page.state === 'candidate-ready' &&
+      (!page.requestHash || !page.responseHash || !page.candidateHash)
+    ) {
+      throw new Error('incoherent candidate-ready page state')
+    }
+    if (page.state === 'failed' && !hasBlockingIssue(page)) {
+      throw new Error('incoherent failed page state')
+    }
+    if (page.state === 'accepted' && (!page.candidateHash || hasBlockingIssue(page))) {
+      throw new Error('incoherent accepted page state')
+    }
+  }
+
+  if (manifest.state === 'preflight' && manifest.pages.some((page) => page.state !== 'pending')) {
+    throw new Error('incoherent preflight translation job')
+  }
+  if (manifest.state === 'running' && manifest.pages.some((page) => page.state === 'accepted')) {
+    throw new Error('incoherent running translation job')
+  }
+  if (
+    manifest.state === 'ready' &&
+    (manifest.pages.length === 0 ||
+      manifest.guarantees.pdfStructure !== 'passed' ||
+      manifest.pages.some((page) => page.state !== 'candidate-ready' || hasBlockingIssue(page)))
+  ) {
+    throw new Error(
+      'incoherent ready translation job requires candidate-ready pages and passed structure'
+    )
+  }
+  if (manifest.state === 'failed' && !manifest.pages.some(hasBlockingIssue)) {
+    throw new Error('incoherent failed translation job requires a blocking issue')
+  }
+  if (
+    manifest.state === 'applied' &&
+    (manifest.pages.length === 0 ||
+      manifest.guarantees.pdfStructure !== 'passed' ||
+      manifest.pages.some(
+        (page) => page.state !== 'accepted' || !page.candidateHash || hasBlockingIssue(page)
+      ))
+  ) {
+    throw new Error('incoherent applied translation job requires accepted non-blocking pages')
   }
 }
 
@@ -367,6 +459,23 @@ export function createTranslationJobStore(
     }
   }
 
+  function assertStateTransition(
+    existing: TranslationJobManifest,
+    replacement: TranslationJobManifest
+  ): void {
+    if (!JOB_TRANSITIONS[existing.state].has(replacement.state)) {
+      throw new Error(
+        `invalid translation job transition ${existing.state} -> ${replacement.state}`
+      )
+    }
+    for (const [index, page] of replacement.pages.entries()) {
+      const previous = existing.pages[index]
+      if (!PAGE_TRANSITIONS[previous.state].has(page.state)) {
+        throw new Error(`invalid translation page transition ${previous.state} -> ${page.state}`)
+      }
+    }
+  }
+
   async function readManifestLocked(jobId: string): Promise<TranslationJobManifest | null> {
     const manifest = await readManifestFile(jobId)
     if (!manifest) return null
@@ -412,6 +521,7 @@ export function createTranslationJobStore(
       const existing = await readManifestFile(manifest.jobId)
       if (existing) {
         assertImmutableIdentity(existing, manifest)
+        assertStateTransition(existing, manifest)
         if (hasInvalidRetention(existing, currentTime)) {
           await deleteJobFiles(manifest.jobId)
           throw new Error('translation job has invalid retention metadata')

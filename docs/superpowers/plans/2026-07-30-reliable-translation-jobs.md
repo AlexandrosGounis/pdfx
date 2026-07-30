@@ -653,8 +653,17 @@ export interface TranslationJobDeps {
   translatePage(pageId: string, signal: AbortSignal): Promise<TranslatedPageResponse>
   buildCandidate(pageId: string, response: TranslatedPageResponse): Promise<CandidateResult>
   persist(manifest: TranslationJobManifest): Promise<void>
-  applyBatch(candidates: CandidateResult[]): Promise<void>
-  readCurrentPage(pageId: string): Promise<{ bytes: Uint8Array; pageIndex: number } | null>
+  applyBatch(
+    candidates: CandidateResult[],
+    expectedSources: Array<{
+      pageId: string
+      expectedRevision: string
+      expectedPageIndex: number
+    }>
+  ): Promise<void>
+  readCurrentPage(
+    pageId: string
+  ): Promise<{ bytes: Uint8Array; pageIndex: number; revision: string } | null>
   artifacts: {
     write(
       hash: string,
@@ -693,6 +702,11 @@ export function cancelTranslationJob(
 acceptance boundary. An interrupted run remains recoverable; only `cancelTranslationJob` writes
 the terminal cancelled state that triggers artifact cleanup.
 
+`revision` is a runtime compare-and-swap guard supplied by the collection adapter (`PdfSource.id`
+in Task 8). Durable recovery continues to use the source and candidate hashes. `applyBatch` must
+validate every expected revision and page index synchronously before its single collection state
+update and undo entry.
+
 - [ ] **Step 1: Write atomicity and recovery tests**
 
 Prove:
@@ -708,11 +722,13 @@ Prove:
 
 The runner snapshots each source as `{sourceHash, sourcePageIndex}`, stages the source PDF,
 translates and validates candidates, and persists after every state transition. It never calls
-`applyBatch` and never commits page by page. `applyPreparedTranslationJob` reloads and re-hashes
-every staged candidate, checks that each current source still matches the frozen source identity,
-then calls `applyBatch` exactly once. If a previous atomic apply succeeded but manifest persistence
-failed, a retry recognizes that every current page already matches its candidate and only
-finalizes the manifest.
+`applyBatch` and never commits page by page. `applyPreparedTranslationJob` first reads and hashes
+every current source while capturing its runtime revision. If every page already matches its
+candidate, it finalizes the manifest without requiring staged artifacts. If a batch is required,
+it then reloads and re-hashes every candidate and calls `applyBatch` exactly once with the captured
+expected revisions and page indexes. If a previous atomic apply succeeded but manifest
+persistence failed, a retry therefore recognizes the candidate sources even after terminal
+artifact cleanup and only finalizes the manifest.
 
 - [ ] **Step 3: Add batch page-source undo**
 
