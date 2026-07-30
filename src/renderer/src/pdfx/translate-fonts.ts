@@ -104,6 +104,26 @@ interface ParsedProgram {
   capHeightEm: number | null
 }
 
+interface FontProgramFace {
+  hasGlyphForCodePoint(codePoint: number): boolean
+  glyphForCodePoint(codePoint: number): {
+    bbox?: { width?: number; height?: number }
+  }
+}
+
+export function fontProgramCovers(parsed: FontProgramFace, text: string): boolean {
+  for (const ch of text) {
+    if (ch === '\n') continue
+    const codePoint = ch.codePointAt(0) as number
+    if (!parsed.hasGlyphForCodePoint(codePoint)) return false
+    if (!/\s/u.test(ch)) {
+      const box = parsed.glyphForCodePoint(codePoint).bbox
+      if (!box || (box.width ?? 0) <= 0 || (box.height ?? 0) <= 0) return false
+    }
+  }
+  return true
+}
+
 function parseProgram(bytes: Uint8Array): ParsedProgram | null {
   try {
     const buffer = bytes.buffer.slice(
@@ -114,15 +134,9 @@ function parseProgram(bytes: Uint8Array): ParsedProgram | null {
     const glyph = parsed.layout('H').glyphs[0]
     return {
       buffer,
-      // hasGlyphForCodePoint asks the cmap for a real glyph id; characterSet would also count
-      // the holes of a format-4 segment range, and those render as .notdef tofu.
-      covers: (text) => {
-        for (const ch of text) {
-          if (ch === '\n') continue
-          if (!parsed.hasGlyphForCodePoint(ch.codePointAt(0) as number)) return false
-        }
-        return true
-      },
+      // The coverage check rejects both format-4 cmap holes and subset fonts whose cmap still
+      // names glyphs that were stripped down to empty outlines.
+      covers: (text) => fontProgramCovers(parsed, text),
       capHeightEm: glyph ? glyph.bbox.maxY / parsed.unitsPerEm : null
     }
   } catch {

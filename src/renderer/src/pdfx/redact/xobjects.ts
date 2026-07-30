@@ -9,6 +9,15 @@ export interface XObjectInfo {
   drawsText?: boolean
 }
 
+function deviceBounds(info: XObjectInfo, ctm: Matrix): Box | null {
+  if (info.kind === 'image') return quadBounds(ctm, 0, 0, 1, 1)
+  if (info.kind === 'form' && info.bbox) {
+    const placed = multiply(info.matrix ?? IDENTITY, ctm)
+    return quadBounds(placed, info.bbox[0], info.bbox[1], info.bbox[2], info.bbox[3])
+  }
+  return null
+}
+
 /**
  * True when the object itself is the kind that may be left in place. Redaction must remove
  * everything under the rect, so it never qualifies. Translation only deletes glyph bytes and
@@ -30,18 +39,21 @@ export function xobjectFailure(
   paintedOver: boolean[] = []
 ): string | null {
   if (!info) return `unknown xobject /${name}`
-  let device: Box
-  if (info.kind === 'image') {
-    device = quadBounds(ctm, 0, 0, 1, 1)
-  } else if (info.kind === 'form' && info.bbox) {
-    const placed = multiply(info.matrix ?? IDENTITY, ctm)
-    device = quadBounds(placed, info.bbox[0], info.bbox[1], info.bbox[2], info.bbox[3])
-  } else {
-    return `xobject /${name} has no usable bbox`
-  }
+  const device = deviceBounds(info, ctm)
+  if (!device) return `xobject /${name} has no usable bbox`
   if (!overlapsAny(device, rects)) return null
   if (allowUnderlying && mayRemain(info) && isUnderlying(device, rects, paintedOver)) return null
   return `${info.kind} xobject overlaps redaction`
+}
+
+export function formOverlapsRedaction(
+  info: XObjectInfo | undefined,
+  ctm: Matrix,
+  rects: Box[]
+): boolean {
+  if (info?.kind !== 'form') return false
+  const device = deviceBounds(info, ctm)
+  return !!device && overlapsAny(device, rects)
 }
 
 /**

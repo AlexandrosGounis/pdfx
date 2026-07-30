@@ -1,6 +1,6 @@
 import { tokenizeContent, INLINE_IMAGE_OP } from './tokens'
 import { intersectionArea } from './geometry'
-import type { Box } from './geometry'
+import type { Box, Matrix } from './geometry'
 import type { FontWidths } from './fonts'
 import { OperandCollector, operandFromToken, operandNumbers } from './operands'
 import type { Segment } from './emit'
@@ -12,7 +12,7 @@ import { applyStateOp } from './state-ops'
 import { scrubShownText } from './show-text'
 import type { ShowTextOutcome } from './show-text'
 import { MarkedContentTracker } from './marked-content'
-import { inlineImageFailure, xobjectFailure } from './xobjects'
+import { formOverlapsRedaction, inlineImageFailure, xobjectFailure } from './xobjects'
 import type { XObjectInfo } from './xobjects'
 
 export interface RemovedGlyphInfo {
@@ -37,6 +37,12 @@ export interface ScrubOptions {
    *  the permanence of a removal on a heuristic — an exotic font (Type3 with wide glyph
    *  procedures) could exceed it and leave extractable text under the drawn box. */
   estimateUnmeasuredText?: boolean
+  initialCtm?: Matrix
+  scrubFormXObject?: (
+    name: string,
+    ctm: Matrix,
+    onRemovedGlyph: (glyph: RemovedGlyphInfo) => void
+  ) => { ok: true; replacementName: string | null } | { ok: false; reason: string }
 }
 
 export type ScrubResult =
@@ -50,6 +56,7 @@ export function scrubContent(data: Uint8Array, opts: ScrubOptions): ScrubResult 
   if (!tokens) return failure('unparseable content stream')
 
   const state = new TextState()
+  if (opts.initialCtm) state.ctm = opts.initialCtm
   const collector = new OperandCollector()
   const marked = new MarkedContentTracker(opts.hiddenProps)
   const edits: Edit[] = []
@@ -57,13 +64,16 @@ export function scrubContent(data: Uint8Array, opts: ScrubOptions): ScrubResult 
   // Paint-order bookkeeping: which rects have already lost glyphs. Anything drawn after that
   // sits on top of the text rather than under it — see isUnderlying in xobjects.ts.
   const paintedOver: boolean[] = opts.rects.map(() => false)
-  const onGlyphRemoved = (box: Box): void => {
+  const recordRemoved = (glyph: RemovedGlyphInfo): void => {
     removed++
     for (const [i, rect] of opts.rects.entries()) {
-      if (intersectionArea(box, rect) > 1e-6) paintedOver[i] = true
+      if (intersectionArea(glyph.box, rect) > 1e-6) paintedOver[i] = true
     }
     marked.markDirty()
-    opts.onRemovedGlyph?.({
+    opts.onRemovedGlyph?.(glyph)
+  }
+  const onGlyphRemoved = (box: Box): void => {
+    recordRemoved({
       box,
       color: state.fillColor,
       capHeightPts: state.font?.capHeight
@@ -151,16 +161,30 @@ export function scrubContent(data: Uint8Array, opts: ScrubOptions): ScrubResult 
       }
       if (changed) edits.push({ start, end, text: segmentsToTj(segments) })
     } else if (op === 'Do' && operands.length === 1 && operands[0].kind === 'name') {
-      const info = opts.xobjects.get(operands[0].value)
+      const xobjectName = operands[0].value
+      const info = opts.xobjects.get(xobjectName)
       const problem = xobjectFailure(
         info,
-        operands[0].value,
+        xobjectName,
         state.ctm,
         opts.rects,
         opts.allowUnderlyingXObjects,
         paintedOver
       )
-      if (problem) return failure(problem)
+      if (
+        problem &&
+        opts.allowUnderlyingXObjects &&
+        opts.scrubFormXObject &&
+        formOverlapsRedaction(info, state.ctm, opts.rects)
+      ) {
+        const nested = opts.scrubFormXObject(xobjectName, state.ctm, recordRemoved)
+        if (!nested.ok) return failure(nested.reason)
+        if (nested.replacementName) {
+          edits.push({ start, end, text: `/${nested.replacementName} Do` })
+        }
+      } else if (problem) {
+        return failure(problem)
+      }
     } else if (op === INLINE_IMAGE_OP) {
       const problem = inlineImageFailure(
         state.ctm,
