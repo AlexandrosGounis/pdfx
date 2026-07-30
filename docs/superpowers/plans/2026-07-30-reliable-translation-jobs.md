@@ -236,6 +236,7 @@ export interface TranslationIssue {
     | 'possible-overlap'
     | 'possible-artwork-drift'
     | 'modified-after-check'
+    | 'provider-failure'
   severity: 'blocking' | 'warning'
   pageId: string
   message: string
@@ -244,6 +245,7 @@ export interface TranslationIssue {
 export interface TranslationPageRecord {
   pageId: string
   sourceHash: string
+  sourcePageIndex?: number
   requestHash?: string
   responseHash?: string
   candidateHash?: string
@@ -652,6 +654,18 @@ export interface TranslationJobDeps {
   buildCandidate(pageId: string, response: TranslatedPageResponse): Promise<CandidateResult>
   persist(manifest: TranslationJobManifest): Promise<void>
   applyBatch(candidates: CandidateResult[]): Promise<void>
+  readCurrentPage(pageId: string): Promise<{ bytes: Uint8Array; pageIndex: number } | null>
+  artifacts: {
+    write(
+      hash: string,
+      kind: 'source.pdf' | 'candidate.pdf' | 'response.json',
+      bytes: Uint8Array
+    ): Promise<void>
+    read(
+      hash: string,
+      kind: 'source.pdf' | 'candidate.pdf' | 'response.json'
+    ): Promise<Uint8Array | null>
+  }
 }
 
 export function runTranslationJob(
@@ -660,7 +674,24 @@ export function runTranslationJob(
   signal: AbortSignal,
   onChange: (manifest: TranslationJobManifest) => void
 ): Promise<TranslationJobManifest>
+
+export function applyPreparedTranslationJob(
+  manifest: TranslationJobManifest,
+  deps: TranslationJobDeps,
+  signal: AbortSignal,
+  onChange: (manifest: TranslationJobManifest) => void
+): Promise<TranslationJobManifest>
+
+export function cancelTranslationJob(
+  manifest: TranslationJobManifest,
+  deps: Pick<TranslationJobDeps, 'persist'>,
+  onChange: (manifest: TranslationJobManifest) => void
+): Promise<TranslationJobManifest>
 ```
+
+`runTranslationJob` prepares only. Calling `applyPreparedTranslationJob` is the explicit user
+acceptance boundary. An interrupted run remains recoverable; only `cancelTranslationJob` writes
+the terminal cancelled state that triggers artifact cleanup.
 
 - [ ] **Step 1: Write atomicity and recovery tests**
 
@@ -668,15 +699,20 @@ Prove:
 
 - A page-3 failure leaves the visible collection unchanged.
 - Restarting with pages 1 and 2 cached performs provider work only for page 3 onward.
+- A candidate is always reloaded from staging and re-hashed immediately before apply.
 - Apply swaps all page sources in one state update and one undo entry.
 - Undo restores every original source in one action.
 - Cancel deletes staging and leaves the collection unchanged.
 
 - [ ] **Step 2: Implement prepare-first execution**
 
-The runner snapshots all source hashes, translates and validates candidates, persists after every
-state transition, and calls `applyBatch` only when all selected pages are candidate-ready and the
-user accepts. It never commits page by page.
+The runner snapshots each source as `{sourceHash, sourcePageIndex}`, stages the source PDF,
+translates and validates candidates, and persists after every state transition. It never calls
+`applyBatch` and never commits page by page. `applyPreparedTranslationJob` reloads and re-hashes
+every staged candidate, checks that each current source still matches the frozen source identity,
+then calls `applyBatch` exactly once. If a previous atomic apply succeeded but manifest persistence
+failed, a retry recognizes that every current page already matches its candidate and only
+finalizes the manifest.
 
 - [ ] **Step 3: Add batch page-source undo**
 
@@ -689,6 +725,10 @@ undo/redo in `App.tsx`.
 After any chat, manual, undo, redo, or form mutation affecting a translated page, compare current
 source hashes to the manifest candidate hashes. Mark that page `modified-after-check` and remove
 its passed structural status until QA is rerun.
+
+Expose a small page-mutation event boundary from the collection/App layer so Task 8 can subscribe
+the active manifest. Translation apply itself is exempt; its later undo/redo is not. Invalidation
+is irreversible until QA reruns, even if redo restores candidate bytes.
 
 - [ ] **Step 5: Verify and commit**
 
