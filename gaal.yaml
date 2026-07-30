@@ -1,0 +1,8 @@
+schema: 1
+
+content:
+  - source: .
+    agents: ["codex"]
+    root: workspace
+    paths:
+      CLAUDE.md: AGENTS.md

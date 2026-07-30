@@ -1,0 +1,56 @@
+# PDF translation regression policy
+
+This file records failure classes that PDFx must not reintroduce. It is a living checklist: every
+new translation or rendering defect must add a focused automated regression test and, when it
+represents a new class of failure, a new invariant here.
+
+## Permanent invariants
+
+- Reflow every segment on a translated multi-segment line. Do not leave unchanged neighbours at
+  their original x-position when translated text changes width.
+- Re-embed usable source fonts when possible. Validate real glyph coverage, including non-empty
+  outlines, before selecting a font.
+- Pick one compatible font per style group so adjacent translated runs do not switch typeface
+  because only one run contains an accented glyph.
+- Preserve French accents and other required glyphs. Missing source glyphs must use a compatible
+  fallback consistently.
+- Size paragraphs against all available lines and slots, not only the shortest original segment.
+- Reflow prose around fixed inline anchors, metrics, columns, and tab stops without moving the
+  anchors or merging independent layout lanes.
+- Keep small adjacent citations and footnote markers attached to the translated run. Preserve
+  their superscript baseline and move them after the translated text.
+- Resolve the resources actually referenced by Form XObjects. Do not assume that every
+  overlapping form contains removable text.
+- Redact surgically: remove the target text while preserving form artwork, decorations,
+  backgrounds, photographs, and original colours.
+- Keep a rewritten PDF editable and translatable again. Font aliases and text state created by a
+  previous PDFx pass must remain readable by the next pass.
+- Preserve page boxes, orientation, ordering, links, numbers, citations, bullets, heading
+  hierarchy, and non-text artwork during translation and export.
+
+## Required workflow for every reported defect
+
+1. Start from the original source PDF and identify the exact printed page and PDF page.
+2. Confirm the root cause with evidence such as extracted segments, font metadata, content-stream
+   inspection, bounding boxes, or rendered pixels.
+3. Add a regression test that fails before the production change. Prefer a minimal fixture, but
+   retain the real page geometry when layout relationships caused the defect.
+4. Implement the general rule in the translation, fitting, font, redaction, or export pipeline.
+   Do not treat a hand-patched output PDF as the reusable fix.
+5. Run:
+
+   ```sh
+   yarn test
+   yarn typecheck
+   yarn build
+   ```
+
+6. Regenerate the deliverable from the original PDF after ensuring the running application has
+   loaded the latest code.
+7. Render every output page to PNG and inspect the complete document. Compare the reported areas
+   against the source and use bounding-box extraction for overlaps or alignment defects.
+8. Deliver the verified PDF and commit the implementation together with its regression test.
+
+If the external translation service is unavailable, stop after two or three varied attempts.
+Repairing an already translated artifact may unblock delivery, but it does not replace the
+general code fix and regression test.
