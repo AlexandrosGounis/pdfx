@@ -1,4 +1,5 @@
 import type { MarkRect } from '../edit/types'
+import type { OcrWord } from '../ocr/types'
 import type { PageEntry } from '../types'
 import {
   clusterLines,
@@ -22,6 +23,27 @@ export interface PageSegment extends SegmentStyle {
   widthPts: number
   baselineX: number
   baselineY: number
+}
+
+export type TranslationPageKind = 'text-native' | 'ocr-review' | 'unsupported'
+
+export interface ClassifiedPageSegments {
+  kind: TranslationPageKind
+  segments: PageSegment[]
+}
+
+export function classifyPageSegments(
+  segments: readonly PageSegment[],
+  ocrWords: readonly OcrWord[] | undefined
+): ClassifiedPageSegments {
+  if (segments.length > 0) {
+    return { kind: 'text-native', segments: [...segments] }
+  }
+
+  return {
+    kind: ocrWords !== undefined && ocrWords.length > 0 ? 'ocr-review' : 'unsupported',
+    segments: []
+  }
 }
 
 const RECT_PAD_PX = 1
