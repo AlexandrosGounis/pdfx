@@ -251,6 +251,31 @@ export async function translatePageAgainstFrozenSource<T>({
   return translate()
 }
 
+export async function runTranslationOperation({
+  operation,
+  incoming,
+  sourceIdentities,
+  readCurrentIdentity,
+  deps,
+  signal,
+  onChange
+}: {
+  operation: 'prepare' | 'apply'
+  incoming: TranslationJobManifest
+  sourceIdentities: readonly TranslationPlanSourceIdentity[]
+  readCurrentIdentity: (runtimePageId: string) => Promise<CurrentTranslationSourceIdentity | null>
+  deps: TranslationJobDeps
+  signal: AbortSignal
+  onChange: (manifest: TranslationJobManifest) => void
+}): Promise<TranslationJobManifest> {
+  if (operation === 'prepare') {
+    await assertPlanSourceIdentitiesCurrent(sourceIdentities, readCurrentIdentity)
+    signal.throwIfAborted()
+    return runTranslationJob(incoming, deps, signal, onChange)
+  }
+  return applyPreparedTranslationJob(incoming, deps, signal, onChange)
+}
+
 async function buildPlanForBindings(
   docs: readonly DocEntry[],
   bindings: readonly PlanBinding[],
@@ -454,6 +479,49 @@ export function epochBoundManifestCallback(
   }
 }
 
+export interface TranslationCancellationCoordination {
+  current: Promise<TranslationJobManifest | null> | null
+}
+
+export function cancelLatestTranslationJob(
+  coordination: TranslationCancellationCoordination,
+  {
+    epoch,
+    currentEpoch,
+    jobId,
+    pendingOperation,
+    readPersisted,
+    persist
+  }: {
+    epoch: number
+    currentEpoch: () => number
+    jobId: string
+    pendingOperation: Promise<void> | null
+    readPersisted: (jobId: string) => Promise<TranslationJobManifest | null>
+    persist: (manifest: TranslationJobManifest) => Promise<void>
+  }
+): Promise<TranslationJobManifest | null> {
+  if (coordination.current) return coordination.current
+
+  const execute = async (): Promise<TranslationJobManifest | null> => {
+    await pendingOperation?.catch(() => undefined)
+    if (currentEpoch() !== epoch) return null
+    const latest = await readPersisted(jobId)
+    if (currentEpoch() !== epoch) return null
+    if (!latest) throw new Error(`Translation job ${jobId} is no longer available.`)
+    if (latest.state === 'applied' || latest.state === 'cancelled') return latest
+    const cancelled = await cancelTranslationJob(latest, { persist }, () => undefined)
+    return currentEpoch() === epoch ? cancelled : null
+  }
+
+  let tracked: Promise<TranslationJobManifest | null>
+  tracked = execute().finally(() => {
+    if (coordination.current === tracked) coordination.current = null
+  })
+  coordination.current = tracked
+  return tracked
+}
+
 function pageHasCheckedTranslationProvenance(
   page: TranslationJobManifest['pages'][number]
 ): boolean {
@@ -607,6 +675,7 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
   const activeSourceIdentitiesRef = useRef<TranslationPlanSourceIdentity[]>([])
   const operationControllerRef = useRef<AbortController | null>(null)
   const operationPromiseRef = useRef<Promise<void> | null>(null)
+  const cancellationRef = useRef<TranslationCancellationCoordination>({ current: null })
   const operationIdRef = useRef(0)
   const recoveryIdRef = useRef(0)
   const preflightIdRef = useRef(0)
@@ -900,25 +969,22 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
       )
       const execute = async (): Promise<void> => {
         try {
-          await assertPlanSourceIdentitiesCurrent(built.sourceIdentities, (runtimePageId) =>
-            currentPlanSourceIdentity(docsRef.current, runtimePageId)
-          )
-          controller.signal.throwIfAborted()
           const deps = createDeps(
             incoming.jobId,
             built.plan,
             built.runtimePageIds,
             built.sourceIdentities
           )
-          const next =
-            operation === 'apply'
-              ? await applyPreparedTranslationJob(
-                  incoming,
-                  deps,
-                  controller.signal,
-                  publishManifest
-                )
-              : await runTranslationJob(incoming, deps, controller.signal, publishManifest)
+          const next = await runTranslationOperation({
+            operation,
+            incoming,
+            sourceIdentities: built.sourceIdentities,
+            readCurrentIdentity: (runtimePageId) =>
+              currentPlanSourceIdentity(docsRef.current, runtimePageId),
+            deps,
+            signal: controller.signal,
+            onChange: publishManifest
+          })
           if (controller.signal.aborted || operationId !== operationIdRef.current) return
           publishManifest(next)
           await refreshRecoverableJobs()
@@ -1052,22 +1118,34 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
   }, [runOperation])
 
   const cancel = useCallback(async (): Promise<void> => {
+    const inFlight = cancellationRef.current.current
+    if (inFlight) {
+      await inFlight
+      return
+    }
     const current = manifestRef.current
     if (!current || current.state === 'applied' || current.state === 'cancelled') return
-    ++operationIdRef.current
+    const operationId = ++operationIdRef.current
     operationControllerRef.current?.abort()
-    await operationPromiseRef.current?.catch(() => undefined)
     try {
-      const next = await cancelTranslationJob(
-        manifestRef.current ?? current,
-        { persist: (value) => translationJobStore.writeManifest(value) },
-        acceptManifest
-      )
-      acceptManifest(next)
-      if (mountedRef.current) setRunning(false)
-      await refreshRecoverableJobs()
+      const next = await cancelLatestTranslationJob(cancellationRef.current, {
+        epoch: operationId,
+        currentEpoch: () => operationIdRef.current,
+        jobId: current.jobId,
+        pendingOperation: operationPromiseRef.current,
+        readPersisted: (jobId) => translationJobStore.readManifest(jobId),
+        persist: (value) => translationJobStore.writeManifest(value)
+      })
+      if (next && operationId === operationIdRef.current) {
+        acceptManifest(next)
+        await refreshRecoverableJobs()
+      }
     } catch (cause) {
-      if (mountedRef.current) setError(errorMessage(cause))
+      if (mountedRef.current && operationId === operationIdRef.current) {
+        setError(errorMessage(cause))
+      }
+    } finally {
+      if (mountedRef.current && operationId === operationIdRef.current) setRunning(false)
     }
   }, [acceptManifest, refreshRecoverableJobs])
 

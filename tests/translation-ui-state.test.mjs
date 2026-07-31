@@ -10,12 +10,14 @@ import { createServer } from 'vite'
 
 let server
 let abandonTranslationManifestForPreparationMutation
+let cancelLatestTranslationJob
 let createTranslationJobStore
 let epochBoundManifestCallback
 let makeManifest
 let matchRecoverableTranslationJob
 let mappedDurablePageIds
 let missingMappedDurablePageIds
+let runTranslationOperation
 let settlePreparationMutation
 let translatePageAgainstFrozenSource
 let translationGuaranteeLabels
@@ -51,10 +53,12 @@ before(async () => {
   ))
   ;({
     abandonTranslationManifestForPreparationMutation,
+    cancelLatestTranslationJob,
     epochBoundManifestCallback,
     matchRecoverableTranslationJob,
     mappedDurablePageIds,
     missingMappedDurablePageIds,
+    runTranslationOperation,
     settlePreparationMutation,
     translatePageAgainstFrozenSource,
     translationGuaranteeLabels,
@@ -91,6 +95,33 @@ function deferred() {
     resolve = done
   })
   return { promise, resolve }
+}
+
+async function persistReadyManifest(store, candidateBytes) {
+  const preflight = manifest()
+  const sourceBytes = new Uint8Array([1, 2, 3])
+  const sourceHash = createHash('sha256').update(sourceBytes).digest('hex')
+  const candidateHash = createHash('sha256').update(candidateBytes).digest('hex')
+  const running = structuredClone(preflight)
+  running.state = 'running'
+  running.pages[0].sourceHash = sourceHash
+  running.pages[0].sourcePageIndex = 0
+  const translated = structuredClone(running)
+  translated.pages[0].state = 'translated'
+  translated.pages[0].requestHash = 'b'.repeat(64)
+  translated.pages[0].responseHash = 'c'.repeat(64)
+  const ready = structuredClone(translated)
+  ready.state = 'ready'
+  ready.guarantees.pdfStructure = 'passed'
+  ready.guarantees.layout = 'passed'
+  ready.pages[0].state = 'candidate-ready'
+  ready.pages[0].candidateHash = candidateHash
+
+  await store.writeManifest(preflight)
+  await store.writeManifest(running)
+  await store.writeManifest(translated)
+  await store.writeManifest(ready)
+  return { candidateHash, ready, running, translated }
 }
 
 test('the UI never labels structural QA as translation verified', () => {
@@ -340,6 +371,170 @@ test('a source identity changed after preflight is rejected before a provider ca
     )
   }
   assert.equal(providerCalls, 0)
+})
+
+test('apply recovery bypasses preflight identities and finalizes current candidates without a second batch', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfx-task8-apply-recovery-'))
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:00:00Z'))
+  try {
+    const candidateBytes = new Uint8Array([9, 8, 7])
+    const { candidateHash, ready } = await persistReadyManifest(store, candidateBytes)
+    let identityReads = 0
+    let applyBatches = 0
+
+    const applied = await runTranslationOperation({
+      operation: 'apply',
+      incoming: ready,
+      sourceIdentities: [
+        {
+          pageId: 'page-1',
+          runtimePageId: 'runtime-page-1',
+          sourceHash: 'f'.repeat(64),
+          sourcePageIndex: 99,
+          revision: 'obsolete-preflight-source'
+        }
+      ],
+      readCurrentIdentity: async () => {
+        identityReads += 1
+        throw new Error('apply must not consult preflight source identities')
+      },
+      deps: {
+        async translatePage() {
+          throw new Error('apply must not call the provider')
+        },
+        async buildCandidate() {
+          throw new Error('apply must not rebuild candidates')
+        },
+        persist: (next) => store.writeManifest(next),
+        async applyBatch() {
+          applyBatches += 1
+        },
+        async readCurrentPage() {
+          return {
+            bytes: candidateBytes,
+            pageIndex: 0,
+            revision: `candidate:${candidateHash}`
+          }
+        },
+        artifacts: {
+          async write() {
+            throw new Error('apply recovery must not stage artifacts')
+          },
+          async read() {
+            return null
+          }
+        }
+      },
+      signal: new AbortController().signal,
+      onChange() {}
+    })
+
+    assert.equal(identityReads, 0)
+    assert.equal(applyBatches, 0)
+    assert.equal(applied.state, 'applied')
+    assert.equal((await store.readManifest(ready.jobId)).state, 'applied')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('cancel waits for late durable progress, cancels it once, and cleans staged candidates', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfx-task8-cancel-latest-'))
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:00:00Z'))
+  try {
+    const staleUi = manifest()
+    const running = structuredClone(staleUi)
+    running.state = 'running'
+    running.pages[0].sourceHash = '1'.repeat(64)
+    running.pages[0].sourcePageIndex = 0
+    await store.writeManifest(staleUi)
+    await store.writeManifest(running)
+
+    const releasePersistence = deferred()
+    const candidateBytes = new Uint8Array([4, 5, 6])
+    const candidateHash = createHash('sha256').update(candidateBytes).digest('hex')
+    const pendingOperation = (async () => {
+      await releasePersistence.promise
+      const translated = structuredClone(running)
+      translated.pages[0].state = 'translated'
+      translated.pages[0].requestHash = '2'.repeat(64)
+      translated.pages[0].responseHash = '3'.repeat(64)
+      const candidateReady = structuredClone(translated)
+      candidateReady.pages[0].state = 'candidate-ready'
+      candidateReady.pages[0].candidateHash = candidateHash
+      await store.writeManifest(translated)
+      await store.writeManifest(candidateReady)
+      await store.writeArtifact(
+        candidateReady.jobId,
+        candidateHash,
+        candidateBytes,
+        'candidate.pdf'
+      )
+    })()
+    let epoch = 2
+    let terminalWrites = 0
+    const coordination = { current: null }
+    const options = {
+      epoch,
+      currentEpoch: () => epoch,
+      jobId: staleUi.jobId,
+      pendingOperation,
+      readPersisted: (jobId) => store.readManifest(jobId),
+      persist: async (next) => {
+        terminalWrites += 1
+        await store.writeManifest(next)
+      }
+    }
+    const firstCancel = cancelLatestTranslationJob(coordination, options)
+    const repeatedCancel = cancelLatestTranslationJob(coordination, options)
+    assert.equal(firstCancel, repeatedCancel)
+
+    releasePersistence.resolve()
+    const [first, repeated] = await Promise.all([firstCancel, repeatedCancel])
+
+    assert.equal(first.state, 'cancelled')
+    assert.equal(repeated.state, 'cancelled')
+    assert.equal(terminalWrites, 1)
+    assert.equal((await store.readManifest(staleUi.jobId)).state, 'cancelled')
+    assert.equal(await store.readArtifact(staleUi.jobId, candidateHash, 'candidate.pdf'), null)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('cancel accepts an already applied durable manifest without rewriting it', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfx-task8-cancel-applied-'))
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:00:00Z'))
+  try {
+    const candidateBytes = new Uint8Array([7, 7, 7])
+    const { ready } = await persistReadyManifest(store, candidateBytes)
+    const applied = structuredClone(ready)
+    applied.state = 'applied'
+    applied.pages[0].state = 'accepted'
+    await store.writeManifest(applied)
+
+    let terminalWrites = 0
+    const recovered = await cancelLatestTranslationJob(
+      { current: null },
+      {
+        epoch: 3,
+        currentEpoch: () => 3,
+        jobId: ready.jobId,
+        pendingOperation: Promise.resolve(),
+        readPersisted: (jobId) => store.readManifest(jobId),
+        persist: async (next) => {
+          terminalWrites += 1
+          await store.writeManifest(next)
+        }
+      }
+    )
+
+    assert.equal(recovered.state, 'applied')
+    assert.equal(terminalWrites, 0)
+    assert.equal((await store.readManifest(ready.jobId)).state, 'applied')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('pending and translated mutations wait for persistence and cannot publish ready late', async () => {
