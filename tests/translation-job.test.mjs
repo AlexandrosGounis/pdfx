@@ -18,6 +18,7 @@ let makeManifest
 let replacePageSourcesAtomically
 let runTranslationJob
 let sha256
+let TranslationResponseCacheError
 let validatePageCandidate
 
 const originalDocument = globalThis.document
@@ -63,6 +64,9 @@ before(async () => {
   ))
   ;({ canonicalizeJson, sha256 } = await server.ssrLoadModule(
     '/src/renderer/src/translation/hash.ts'
+  ))
+  ;({ TranslationResponseCacheError } = await server.ssrLoadModule(
+    '/src/renderer/src/translation/provider.ts'
   ))
   ;({ makeManifest } = await server.ssrLoadModule('/src/renderer/src/translation/types.ts'))
   ;({ validatePageCandidate } = await server.ssrLoadModule(
@@ -445,6 +449,53 @@ test('a provider response whose hash does not attest canonical replacements fail
     [...env.artifacts.keys()].some((key) => key.endsWith('.response.json')),
     false
   )
+})
+
+test('a local response-cache failure is blocking, honest, and retryable', async () => {
+  const env = await harness(['page-1'])
+  let attempts = 0
+  env.deps.translatePage = async (pageId, signal) => {
+    signal.throwIfAborted()
+    attempts += 1
+    if (attempts === 1) {
+      throw new TranslationResponseCacheError('write', new Error('cache disk full'))
+    }
+    return translatedResponse(pageId)
+  }
+
+  const failed = await runTranslationJob(
+    env.manifest,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+
+  assert.equal(failed.state, 'failed')
+  assert.equal(failed.pages[0].state, 'failed')
+  assert.deepEqual(failed.pages[0].issues, [
+    {
+      code: 'local-staging-failure',
+      severity: 'blocking',
+      pageId: 'page-1',
+      message: 'Local translation response cache write failed: cache disk full'
+    }
+  ])
+  assert.equal(/provider failed/i.test(failed.pages[0].issues[0].message), false)
+
+  const retried = await runTranslationJob(
+    failed,
+    env.deps,
+    new AbortController().signal,
+    env.onChange
+  )
+
+  assert.equal(retried.state, 'ready')
+  assert.equal(retried.pages[0].state, 'candidate-ready')
+  assert.equal(
+    retried.pages[0].issues.some(({ code }) => code === 'local-staging-failure'),
+    false
+  )
+  assert.equal(attempts, 2)
 })
 
 test('response staging failure stays recoverable and is not misreported as provider failure', async () => {

@@ -82,6 +82,23 @@ export class TranslationResponseValidationError extends Error {
   }
 }
 
+export type TranslationResponseCacheOperation = 'read' | 'write'
+
+export class TranslationResponseCacheError extends Error {
+  constructor(
+    readonly operation: TranslationResponseCacheOperation,
+    cause: unknown
+  ) {
+    super(
+      `Local translation response cache ${operation} failed: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+      { cause }
+    )
+    this.name = 'TranslationResponseCacheError'
+  }
+}
+
 export class UnsupportedTranslationPageError extends Error {
   constructor(pageId: string) {
     super(`Translation page is outside the supported text-native plan: ${pageId}`)
@@ -296,7 +313,12 @@ async function readCachedTranslation(
   requestHash: string,
   expectedIndexes: readonly number[]
 ): Promise<TranslatedPageResponse | null> {
-  const cached = await cache.read(requestHash)
+  let cached: CachedTranslationResponse | null
+  try {
+    cached = await cache.read(requestHash)
+  } catch (cause) {
+    throw new TranslationResponseCacheError('read', cause)
+  }
   if (!cached) return null
 
   if (cached.requestHash !== requestHash) {
@@ -422,7 +444,11 @@ export function createPageTranslator(
       signal.throwIfAborted()
       const bytes = new TextEncoder().encode(canonicalizeJson(object))
       const responseHash = await sha256(bytes)
-      await options.cache.write(requestHash, responseHash, bytes)
+      try {
+        await options.cache.write(requestHash, responseHash, bytes)
+      } catch (cause) {
+        throw new TranslationResponseCacheError('write', cause)
+      }
       return {
         requestHash,
         responseHash,

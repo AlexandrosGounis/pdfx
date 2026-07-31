@@ -1,6 +1,6 @@
 import { candidateBlobMatchesHash, isCandidateEligible, type CandidateResult } from './candidate'
 import { canonicalizeJson, sha256 } from './hash'
-import type { TranslatedPageResponse } from './provider'
+import { TranslationResponseCacheError, type TranslatedPageResponse } from './provider'
 import type {
   TranslationGuarantees,
   TranslationIssue,
@@ -223,7 +223,8 @@ function aggregateGuarantees(
 ): TranslationGuarantees {
   const issues = pages.flatMap((page) => page.issues)
   const blocking = issues.some(
-    ({ severity, code }) => severity === 'blocking' && code !== 'provider-failure'
+    ({ severity, code }) =>
+      severity === 'blocking' && code !== 'provider-failure' && code !== 'local-staging-failure'
   )
   const warning = issues.some(({ severity }) => severity === 'warning')
   return {
@@ -439,13 +440,14 @@ export async function runTranslationJob(
         responseBytes = await assertProviderResponse(response)
       } catch (error) {
         if (isAbortError(error, signal)) throw error
+        const cacheFailure = error instanceof TranslationResponseCacheError
         await failPage(
           manifest,
           index,
           blockingIssue(
             page.pageId,
-            'provider-failure',
-            `Translation provider failed: ${errorMessage(error)}`
+            cacheFailure ? 'local-staging-failure' : 'provider-failure',
+            cacheFailure ? error.message : `Translation provider failed: ${errorMessage(error)}`
           ),
           deps,
           onChange

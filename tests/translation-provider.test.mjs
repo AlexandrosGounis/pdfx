@@ -7,6 +7,7 @@ import { createServer } from 'vite'
 let server
 let createPageTranslator
 let RetryPolicyError
+let TranslationResponseCacheError
 let TranslationResponseValidationError
 let UnsupportedTranslationPageError
 
@@ -17,8 +18,12 @@ before(async () => {
     appType: 'custom',
     logLevel: 'silent'
   })
-  ;({ createPageTranslator, TranslationResponseValidationError, UnsupportedTranslationPageError } =
-    await server.ssrLoadModule('/src/renderer/src/translation/provider.ts'))
+  ;({
+    createPageTranslator,
+    TranslationResponseCacheError,
+    TranslationResponseValidationError,
+    UnsupportedTranslationPageError
+  } = await server.ssrLoadModule('/src/renderer/src/translation/provider.ts'))
   ;({ RetryPolicyError } = await server.ssrLoadModule('/src/renderer/src/translation/retry.ts'))
 })
 
@@ -495,6 +500,63 @@ test('a complete cached response is revalidated and returned without a provider 
   assert.deepEqual(recovered, initial)
   assert.equal(calls, 0)
   assert.equal(cache.writes.length, 1)
+})
+
+test('cache read and write I/O failures are typed separately from provider failures', async () => {
+  let providerCalls = 0
+  const readFailure = translator({
+    cache: {
+      async read() {
+        throw new Error('cache index unavailable')
+      },
+      async write() {
+        throw new Error('write must not run')
+      }
+    },
+    generateObject: async () => {
+      providerCalls += 1
+      return { replacements: [] }
+    }
+  }).instance
+
+  await assert.rejects(readFailure.translatePage(plan(), 'page-1', readFailure.signal), (error) => {
+    assert.equal(error instanceof TranslationResponseCacheError, true)
+    assert.equal(error.operation, 'read')
+    assert.match(error.message, /cache index unavailable/)
+    return true
+  })
+  assert.equal(providerCalls, 0)
+
+  const writeFailure = translator({
+    cache: {
+      async read() {
+        return null
+      },
+      async write() {
+        throw new Error('cache disk full')
+      }
+    },
+    generateObject: async () => {
+      providerCalls += 1
+      return {
+        replacements: [
+          { segment: 2, text: 'Dose RX-7 à 0,03 %.' },
+          { segment: 7, text: 'Conserver Acme.' }
+        ]
+      }
+    }
+  }).instance
+
+  await assert.rejects(
+    writeFailure.translatePage(plan(), 'page-1', writeFailure.signal),
+    (error) => {
+      assert.equal(error instanceof TranslationResponseCacheError, true)
+      assert.equal(error.operation, 'write')
+      assert.match(error.message, /cache disk full/)
+      return true
+    }
+  )
+  assert.equal(providerCalls, 1)
 })
 
 test('a corrupt cache hit fails closed without falling through to the provider', async () => {

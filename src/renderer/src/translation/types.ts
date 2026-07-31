@@ -23,6 +23,7 @@ export interface TranslationIssue {
     | 'possible-overlap'
     | 'possible-artwork-drift'
     | 'modified-after-check'
+    | 'local-staging-failure'
     | 'provider-failure'
   severity: 'blocking' | 'warning'
   pageId: string

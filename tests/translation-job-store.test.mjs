@@ -645,6 +645,39 @@ test('a failed job may retry through running but cannot jump directly to ready',
   assert.equal((await store.readManifest(preflight.jobId)).state, 'running')
 })
 
+test('the store accepts a retryable local staging failure without calling it a provider failure', async () => {
+  const root = await temporaryRoot()
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const preflight = manifestAt('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+  const running = boundRunning(preflight)
+  const failed = {
+    ...running,
+    state: 'failed',
+    pages: running.pages.map((page) => ({
+      ...page,
+      state: 'failed',
+      issues: [
+        {
+          code: 'local-staging-failure',
+          severity: 'blocking',
+          pageId: page.pageId,
+          message: 'Local translation response cache read failed: cache unavailable'
+        }
+      ]
+    }))
+  }
+
+  await store.writeManifest(preflight)
+  await store.writeManifest(running)
+  await store.writeManifest(failed)
+
+  assert.equal((await store.readManifest(preflight.jobId)).state, 'failed')
+  assert.equal(
+    (await store.readManifest(preflight.jobId)).pages[0].issues[0].code,
+    'local-staging-failure'
+  )
+})
+
 test('the store accepts invalidated candidate rebuild only through failed and running', async () => {
   const root = await temporaryRoot()
   const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))

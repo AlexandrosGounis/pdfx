@@ -84,6 +84,7 @@ const ISSUE_CODES = new Set<TranslationIssue['code']>([
   'possible-overlap',
   'possible-artwork-drift',
   'modified-after-check',
+  'local-staging-failure',
   'provider-failure'
 ])
 const ONE_DAY_MS = 24 * 60 * 60 * 1000

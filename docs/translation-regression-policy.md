@@ -61,6 +61,19 @@ the headless translation regression corpus before they become blocking.
   the lightweight manifest for retry or expiry and must not claim provenance was finalized.
 - Compare annotations and links during QA, including their counts, targets, page associations, and
   rectangles. A visually similar page is not equivalent if its interactive navigation changed.
+- Preserve active form values when Apply replaces a shared multi-page source with one candidate
+  source per page. Keep both original and candidate source keys so Apply, Undo, and Redo all fill
+  and invalidate export provenance consistently.
+- Distinguish ordinary, translated, and blocked export capture. Once translated candidates become
+  visible, retain their lineage through pending or rejected manifest persistence; never write an
+  ordinary export, cancel the job, or delete its record until applied provenance is durable and
+  its PDF plus sidecar are finalized.
+- Serialize prepare, Apply, Cancel, and Discard behind one synchronous mutex. Cancel may preempt
+  preparation, but it must not race Apply; while Cancel or Discard is active, Apply and Discard
+  attempts must have no side effects.
+- Classify response-cache read and write failures as retryable local staging failures. They must
+  remain blocking without being reported as provider failures or entering the provider retry
+  policy.
 
 ## Required workflow for every reported defect
 
