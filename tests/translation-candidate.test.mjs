@@ -32,6 +32,7 @@ let isCandidateEligible
 let loadSource
 let measureRenderedInkColor
 let pagesFromSource
+let prepareExportPage
 let rewritePageSegments
 let rewritePageSegmentsDetailed
 let validatePageCandidate
@@ -81,6 +82,7 @@ before(async () => {
   ;({ loadSource, pagesFromSource } = await server.ssrLoadModule(
     '/src/renderer/src/pdfx/source.ts'
   ))
+  ;({ prepareExportPage } = await server.ssrLoadModule('/src/renderer/src/pdfx/export-pages.ts'))
   ;({ rewritePageSegments, rewritePageSegmentsDetailed } = await server.ssrLoadModule(
     '/src/renderer/src/pdfx/translate.ts'
   ))
@@ -842,6 +844,17 @@ test('annotation QA blocks forged lineage and changed raw cross-page destination
         const page = doc.getPage(0)
         const annotation = doc.context.lookup(page.node.Annots().get(0))
         annotation.set(PDFName.of('Dest'), doc.context.obj([page.ref, PDFName.of('Fit')]))
+      },
+      async (doc) => {
+        const page = doc.getPage(0)
+        const annotation = doc.context.lookup(page.node.Annots().get(0))
+        const detachedPage = doc.context.register(
+          doc.context.obj({
+            Type: 'Page',
+            MediaBox: [0, 0, 1, 1]
+          })
+        )
+        annotation.set(PDFName.of('Dest'), doc.context.obj([detachedPage, PDFName.of('Fit')]))
       }
     ]
 
@@ -995,6 +1008,9 @@ test('final documents preserve legacy and NameTree named-destination registries'
       values.push(PDFString.of(unreferencedName))
       values.push(unreferencedDestination)
     }
+    await source.attach(new TextEncoder().encode(`attachment:${fixtureName}`), 'existing.txt', {
+      mimeType: 'text/plain'
+    })
     const bytes = Uint8Array.from(await source.save())
     const exportedBytes = await buildPdf(sourceExportPages(bytes, 2, fixtureName))
     const exported = await loadSource(exportedBytes)
@@ -1005,11 +1021,19 @@ test('final documents preserve legacy and NameTree named-destination registries'
       const unreferenced = await exported.source.pdf.getDestination(unreferencedName)
       assert.ok(unreferenced, `${fixtureName}: unreferenced named destination`)
       assert.equal(await exported.source.pdf.getPageIndex(unreferenced[0]), 0, fixtureName)
+      const attachments = await exported.source.pdf.getAttachments()
+      assert.ok(attachments?.['existing.txt'], `${fixtureName}: existing attachment`)
     } finally {
       await exported.source.pdf.destroy()
     }
 
     const output = await PDFDocument.load(exportedBytes)
+    const outputNames = output.context.lookup(output.catalog.get(PDFName.of('Names')))
+    assert.ok(outputNames instanceof PDFDict, `${fixtureName}: catalog Names`)
+    assert.ok(
+      output.context.lookup(outputNames.get(PDFName.of('EmbeddedFiles'))) instanceof PDFDict,
+      `${fixtureName}: existing EmbeddedFiles`
+    )
     if (registry === 'legacy') {
       assert.ok(
         output.context.lookup(output.catalog.get(PDFName.of('Dests'))) instanceof PDFDict,
@@ -1046,6 +1070,16 @@ test('final documents preserve legacy and NameTree named-destination registries'
       pdfx.context.lookup(names.get(PDFName.of('EmbeddedFiles'))) instanceof PDFDict,
       `${fixtureName}: PDFX manifest attachment`
     )
+    const loadedPdfx = await loadSource(pdfxBytes)
+    try {
+      const attachments = await loadedPdfx.source.pdf.getAttachments()
+      assert.deepEqual(Object.keys(attachments ?? {}).sort(), [
+        'existing.txt',
+        'pdfx-manifest.json'
+      ])
+    } finally {
+      await loadedPdfx.source.pdf.destroy()
+    }
   }
 })
 
@@ -1128,6 +1162,25 @@ test('annotation QA rejects a detached fake Page even when it lists the current 
       JSON.stringify(candidate.issues)
     )
     assert.equal(await isCandidateEligible(candidate), false)
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('redaction fails closed before raster fallback can remove interactive navigation', async () => {
+  const fixture = await pageFixture('text-annotation')
+  try {
+    await assert.rejects(
+      prepareExportPage(fixture.entry, [
+        {
+          id: 'interactive-redaction',
+          kind: 'redact',
+          color: 'black',
+          rects: [{ x: 0, y: 0, w: 1, h: 1 }]
+        }
+      ]),
+      /raster fallback.*interactive/i
+    )
   } finally {
     await disposeFixture(fixture)
   }

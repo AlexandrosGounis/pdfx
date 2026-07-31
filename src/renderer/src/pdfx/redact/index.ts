@@ -3,6 +3,7 @@ import type { PDFContext, PDFDict } from 'pdf-lib'
 import type { Mark } from '../../edit/types'
 import type { PageEntry } from '../../types'
 import type { SourceExportPage } from '../format'
+import { preserveCandidateNavigation } from '../navigation'
 import { IDENTITY, multiply, normalizeRotation, visualRectToUser } from './geometry'
 import type { Box, Matrix } from './geometry'
 import { parseFonts } from './fonts'
@@ -167,6 +168,13 @@ async function attempt(
   const temp = await PDFDocument.create()
   const [page] = await temp.copyPages(source, [entry.pageIndex])
   temp.addPage(page)
+  await preserveCandidateNavigation({
+    sourceDoc: source,
+    sourceBytes: filledBytes ?? entry.source.bytes,
+    sourcePageIndex: entry.pageIndex,
+    sourceNavigationTrusted: entry.source.navigationTrusted,
+    candidateDoc: temp
+  })
 
   const box = page.getCropBox()
   const rot = normalizeRotation(page.getRotation().angle)
@@ -210,7 +218,7 @@ async function attempt(
     bytes,
     sourceKey: `redacted:${entry.id}`,
     pageIndex: 0,
-    navigationTrusted: entry.source.navigationTrusted,
+    navigationTrusted: true,
     marks
   }
 }

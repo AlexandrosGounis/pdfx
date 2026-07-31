@@ -1,6 +1,7 @@
 import { toExportPage } from './source'
 import { rasterizeMarkedPage } from './rasterize'
 import { buildRedactedSourcePage } from './redact'
+import { pageHasInteractiveNavigation } from './navigation'
 import type { Mark } from '../edit/types'
 import type { PageElement } from '../elements/types'
 import type { PageEntry } from '../types'
@@ -25,6 +26,9 @@ async function preparePage(
   if (marks?.some((m) => m.kind === 'redact')) {
     const surgical = await buildRedactedSourcePage(page, marks, filledBytes, { mode: 'redact' })
     if (surgical) return surgical
+    if (await pageHasInteractiveNavigation(filledBytes ?? page.source.bytes, page.pageIndex)) {
+      throw new Error('Raster fallback would remove interactive annotations or named destinations.')
+    }
     return rasterizeMarkedPage(page, marks, filledBytes)
   }
   return toExportPage(page, marks, filledBytes)

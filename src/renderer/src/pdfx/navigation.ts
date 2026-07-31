@@ -7,6 +7,7 @@ import {
   PDFName,
   PDFNull,
   PDFNumber,
+  PDFObjectCopier,
   PDFRawStream,
   PDFRef,
   PDFString
@@ -34,6 +35,7 @@ export interface PageProvenance {
 
 export interface DestinationProvenance extends PageProvenance {
   tail: DestinationTailValue[]
+  rawFingerprint?: string
 }
 
 export interface SemanticDestination {
@@ -59,6 +61,11 @@ interface NamedDestinationDefinition {
   value: PDFObject
 }
 
+interface CatalogNameEntry {
+  label: string
+  value: PDFObject
+}
+
 const textValue = (context: PDFContext, value: PDFObject | undefined): string | null => {
   const resolved = resolve(context, value)
   if (resolved instanceof PDFString || resolved instanceof PDFHexString) {
@@ -66,6 +73,16 @@ const textValue = (context: PDFContext, value: PDFObject | undefined): string | 
   }
   if (resolved instanceof PDFName) return resolved.decodeText()
   return null
+}
+
+function destinationFingerprint(context: PDFContext, value: PDFObject | undefined): string {
+  const resolved = resolve(context, value)
+  return JSON.stringify({
+    rawType: value?.constructor.name ?? null,
+    raw: value?.toString() ?? null,
+    resolvedType: resolved?.constructor.name ?? null,
+    resolved: resolved?.toString() ?? null
+  })
 }
 
 function provenanceDict(context: PDFContext, value: PDFObject | undefined): PDFDict | undefined {
@@ -168,16 +185,20 @@ export function readDestinationProvenance(
   if (!Array.isArray(tail) || !tail.every(validTailValue)) {
     throw new Error('Malformed PDFx destination tail')
   }
+  const rawFingerprint = textValue(context, dict.get(name('RawFingerprint')))
+  if (!rawFingerprint) throw new Error('Malformed PDFx destination fingerprint')
   return {
     sourceHash: readHash(context, dict),
     pageIndex: readPageIndex(context, dict),
-    tail
+    tail,
+    rawFingerprint
   }
 }
 
 function setDestinationProvenance(
   context: PDFContext,
   container: PDFDict,
+  key: PDFName,
   provenance: DestinationProvenance
 ): void {
   container.set(
@@ -185,9 +206,23 @@ function setDestinationProvenance(
     context.obj({
       SourceHash: PDFHexString.fromText(provenance.sourceHash),
       PageIndex: provenance.pageIndex,
-      Tail: PDFHexString.fromText(JSON.stringify(provenance.tail))
+      Tail: PDFHexString.fromText(JSON.stringify(provenance.tail)),
+      RawFingerprint: PDFHexString.fromText(destinationFingerprint(context, container.get(key)))
     })
   )
+}
+
+function trustedDestinationProvenance(
+  context: PDFContext,
+  container: PDFDict,
+  key: PDFName
+): DestinationProvenance | null {
+  const provenance = readDestinationProvenance(context, container)
+  if (!provenance) return null
+  if (provenance.rawFingerprint !== destinationFingerprint(context, container.get(key))) {
+    throw new Error('Candidate raw destination differs from its preserved provenance')
+  }
+  return provenance
 }
 
 function pageByRef(doc: PDFDocument): Map<string, number> {
@@ -250,6 +285,152 @@ function namedDestinationEntries(doc: PDFDocument): Map<string, PDFObject> {
     entries.set(definition.destinationName, definition.value)
   }
   return entries
+}
+
+function catalogNameEntries(context: PDFContext, root: PDFDict): CatalogNameEntry[] {
+  const entries: CatalogNameEntry[] = []
+  const pending = [root]
+  const seen = new Set<PDFDict>()
+  while (pending.length > 0) {
+    const node = pending.pop() as PDFDict
+    if (seen.has(node)) continue
+    seen.add(node)
+    const values = asArray(context, node.get(name('Names')))
+    if (values) {
+      for (let index = 0; index + 1 < values.size(); index += 2) {
+        const label = textValue(context, values.get(index))
+        if (label !== null) entries.push({ label, value: values.get(index + 1) })
+      }
+    }
+    const kids = asArray(context, node.get(name('Kids')))
+    if (!kids) continue
+    for (let index = 0; index < kids.size(); index++) {
+      const child = asDict(context, kids.get(index))
+      if (child) pending.push(child)
+    }
+  }
+  return entries
+}
+
+function objectGraphFingerprint(context: PDFContext, value: PDFObject): string {
+  const seen = new Map<PDFObject, number>()
+  const visit = (candidate: PDFObject | undefined): unknown => {
+    const resolved = resolve(context, candidate)
+    if (!resolved) return null
+    if (
+      resolved instanceof PDFBool ||
+      resolved instanceof PDFNumber ||
+      resolved instanceof PDFName ||
+      resolved instanceof PDFString ||
+      resolved instanceof PDFHexString
+    ) {
+      return [resolved.constructor.name, resolved.toString()]
+    }
+    if (resolved === PDFNull) return null
+    const previous = seen.get(resolved)
+    if (previous !== undefined) return { reference: previous }
+    const id = seen.size
+    seen.set(resolved, id)
+    if (resolved instanceof PDFRawStream) {
+      return {
+        id,
+        stream: Array.from(resolved.getContents()),
+        dictionary: visit(resolved.dict)
+      }
+    }
+    if (resolved instanceof PDFArray) {
+      return {
+        id,
+        array: Array.from({ length: resolved.size() }, (_, index) => visit(resolved.get(index)))
+      }
+    }
+    if (resolved instanceof PDFDict) {
+      return {
+        id,
+        dictionary: [...resolved.entries()]
+          .map(([key, nested]) => [key.decodeText(), nested] as const)
+          .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+          .map(([key, nested]) => [key, visit(nested)])
+      }
+    }
+    return [resolved.constructor.name, resolved.toString()]
+  }
+  return JSON.stringify(visit(value))
+}
+
+function preserveCatalogNameBranches(sourceDoc: PDFDocument, candidateDoc: PDFDocument): void {
+  const sourceNames = asDict(sourceDoc.context, sourceDoc.catalog.get(name('Names')))
+  if (!sourceNames) return
+  const candidateNames =
+    asDict(candidateDoc.context, candidateDoc.catalog.get(name('Names'))) ??
+    candidateDoc.context.obj({})
+  const copier = PDFObjectCopier.for(sourceDoc.context, candidateDoc.context)
+
+  for (const [branchName, sourceValue] of sourceNames.entries()) {
+    if (branchName.decodeText() === 'Dests') continue
+    const sourceRoot = asDict(sourceDoc.context, sourceValue)
+    const candidateRoot = asDict(candidateDoc.context, candidateNames.get(branchName))
+    if (!sourceRoot) {
+      const copied = copier.copy(sourceValue)
+      const existing = candidateNames.get(branchName)
+      if (
+        existing &&
+        objectGraphFingerprint(candidateDoc.context, existing) !==
+          objectGraphFingerprint(candidateDoc.context, copied)
+      ) {
+        throw new Error(`Catalog name branch /${branchName.decodeText()} conflicts`)
+      }
+      candidateNames.set(branchName, copied)
+      continue
+    }
+
+    const sourceEntries = catalogNameEntries(sourceDoc.context, sourceRoot)
+    if (sourceEntries.length === 0) {
+      const copied = copier.copy(sourceValue)
+      const existing = candidateNames.get(branchName)
+      if (
+        existing &&
+        objectGraphFingerprint(candidateDoc.context, existing) !==
+          objectGraphFingerprint(candidateDoc.context, copied)
+      ) {
+        throw new Error(`Catalog name branch /${branchName.decodeText()} conflicts`)
+      }
+      candidateNames.set(branchName, copied)
+      continue
+    }
+
+    const merged = new Map<string, { value: PDFObject; fingerprint: string }>()
+    if (candidateRoot) {
+      for (const entry of catalogNameEntries(candidateDoc.context, candidateRoot)) {
+        merged.set(entry.label, {
+          value: entry.value,
+          fingerprint: objectGraphFingerprint(candidateDoc.context, entry.value)
+        })
+      }
+    }
+    for (const entry of sourceEntries) {
+      const fingerprint = objectGraphFingerprint(sourceDoc.context, entry.value)
+      const previous = merged.get(entry.label)
+      if (previous && previous.fingerprint !== fingerprint) {
+        throw new Error(`Catalog name /${branchName.decodeText()} entry ${entry.label} conflicts`)
+      }
+      if (!previous) {
+        merged.set(entry.label, {
+          value: copier.copy(entry.value),
+          fingerprint
+        })
+      }
+    }
+    const values: PDFObject[] = []
+    for (const [label, entry] of [...merged].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      values.push(PDFHexString.fromText(label), entry.value)
+    }
+    candidateNames.set(
+      branchName,
+      candidateDoc.context.obj({ Names: candidateDoc.context.obj(values) })
+    )
+  }
+  candidateDoc.catalog.set(name('Names'), candidateNames)
 }
 
 function destinationArray(
@@ -341,7 +522,9 @@ function destinationForContainer(
   named: Map<string, PDFObject>,
   trustProvenance: boolean
 ): ResolvedDestination | null {
-  const inherited = trustProvenance ? readDestinationProvenance(doc.context, container) : null
+  const inherited = trustProvenance
+    ? trustedDestinationProvenance(doc.context, container, key)
+    : null
   if (inherited)
     return { ...inherited, destinationName: textValue(doc.context, container.get(key)) }
   return resolveDestination(doc, container.get(key), currentPage, pages, named)
@@ -358,7 +541,7 @@ export function semanticDestination(
   const pages = pageByRef(doc)
   const named = namedDestinationEntries(doc)
   const provenance = options.trustProvenance
-    ? readDestinationProvenance(doc.context, container)
+    ? trustedDestinationProvenance(doc.context, container, key)
     : null
   if (provenance) {
     let actual: ResolvedDestination | null
@@ -423,7 +606,7 @@ function pairedActions(
       trustSourceProvenance
     )
     if (destination) {
-      setDestinationProvenance(candidateDoc.context, candidateAction, destination)
+      setDestinationProvenance(candidateDoc.context, candidateAction, name('D'), destination)
     }
   }
 
@@ -635,7 +818,12 @@ export async function preserveCandidateNavigation(input: {
       sourceNavigationTrusted
     )
     if (destination) {
-      setDestinationProvenance(input.candidateDoc.context, candidateAnnotation, destination)
+      setDestinationProvenance(
+        input.candidateDoc.context,
+        candidateAnnotation,
+        name('Dest'),
+        destination
+      )
     }
     pairedActions(
       input.sourceDoc,
@@ -681,7 +869,29 @@ export async function preserveCandidateNavigation(input: {
       }
     })
   }
+  preserveCatalogNameBranches(input.sourceDoc, input.candidateDoc)
   registerNamedDestinations(input.candidateDoc, candidatePage, registrations)
+}
+
+export async function pageHasInteractiveNavigation(
+  bytes: Uint8Array,
+  pageIndex: number
+): Promise<boolean> {
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true })
+  const page = doc.getPage(pageIndex)
+  const annotations = page.node.Annots()
+  if ((annotations?.size() ?? 0) > 0 || page.node.has(name('AA'))) return true
+  const pages = pageByRef(doc)
+  const named = namedDestinationEntries(doc)
+  for (const definition of namedDestinationDefinitions(doc)) {
+    const resolved = destinationArray(doc.context, definition.value, named)
+    if (!resolved || resolved.array.size() === 0) {
+      throw new Error(`Named destination ${definition.destinationName} is unreadable`)
+    }
+    const target = resolved.array.get(0)
+    if (target instanceof PDFRef && pages.get(target.toString()) === pageIndex) return true
+  }
+  return false
 }
 
 function provenanceKey(provenance: PageProvenance): string {
@@ -721,7 +931,7 @@ function remapAction(
   const action = asDict(context, value)
   if (!action || seen.has(action)) return
   seen.add(action)
-  const provenance = readDestinationProvenance(context, action)
+  const provenance = trustedDestinationProvenance(context, action, name('D'))
   if (provenance) {
     if (!action.has(name('D'))) throw new Error('PDFx action destination is missing')
     action.set(name('D'), remappedDestination(context, page, currentPage, provenance, targets))
@@ -798,7 +1008,7 @@ export function remapExportNavigation(doc: PDFDocument): void {
       for (let index = 0; index < annotations.size(); index++) {
         const annotation = asDict(context, annotations.get(index))
         if (!annotation) continue
-        const provenance = readDestinationProvenance(context, annotation)
+        const provenance = trustedDestinationProvenance(context, annotation, name('Dest'))
         if (provenance) {
           if (!annotation.has(name('Dest'))) {
             throw new Error('PDFx annotation destination is missing')

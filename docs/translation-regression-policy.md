@@ -75,11 +75,17 @@ the headless translation regression corpus before they become blocking.
 - Never trust private navigation keys merely because they occur in imported PDF bytes. Recompute
   ordinary navigation from the real page tree; only sources loaded from a hash-validated internal
   candidate may carry the runtime navigation capability, and every final document must strip it.
+- Freeze that navigation capability with the exact preflight source hash, page index, and revision
+  so durable source reloads cannot silently downgrade a second translation pass.
+- Attest the raw destination object as well as its semantic target. A provenance-marked
+  cross-page link may defer remapping, but a changed or detached raw target must still block QA.
 - Preserve every legacy and NameTree destination whose target page is exported, including names
   not referenced by a page annotation. Merge destination trees with other catalog name branches
   and block contradictory definitions instead of choosing one silently.
 - Normalize an annotation `/P` association to the copied page-tree node. A detached dictionary
   that only resembles a page must never compare equal to the actual containing page.
+- Never rasterize away annotations, page actions, or named destinations as an export fallback.
+  If surgical redaction cannot preserve an interactive page, fail closed before writing output.
 - Preserve active form values when Apply replaces a shared multi-page source with one candidate
   source per page. Keep both original and candidate source keys so Apply, Undo, and Redo all fill
   and invalidate export provenance consistently.

@@ -150,12 +150,14 @@ export interface TranslationPlanSourceIdentity {
   sourceHash: string
   sourcePageIndex: number
   revision: string
+  navigationTrusted?: boolean
 }
 
 export interface CurrentTranslationSourceIdentity {
   sourceHash: string
   sourcePageIndex: number
   revision: string
+  navigationTrusted?: boolean
 }
 
 interface BuiltPlan {
@@ -237,7 +239,8 @@ async function currentPlanSourceIdentity(
   return {
     sourceHash: await sha256(bytes),
     sourcePageIndex: page.pageIndex,
-    revision: page.source.id
+    revision: page.source.id,
+    navigationTrusted: page.source.navigationTrusted === true
   }
 }
 
@@ -251,7 +254,8 @@ export async function assertPlanSourceIdentitiesCurrent(
       !current ||
       current.sourceHash !== identity.sourceHash ||
       current.sourcePageIndex !== identity.sourcePageIndex ||
-      current.revision !== identity.revision
+      current.revision !== identity.revision ||
+      (current.navigationTrusted === true) !== (identity.navigationTrusted === true)
     ) {
       throw new Error(
         `Translation source changed after preflight for page ${identity.pageId}. Run preflight again.`
@@ -281,6 +285,21 @@ export async function translatePageAgainstFrozenSource<T>({
   await assertPlanSourceIdentitiesCurrent(pageIdentities, readCurrent)
   signal.throwIfAborted()
   return translate()
+}
+
+export function navigationTrustForFrozenSource(
+  page: { pageId: string; sourceHash: string; sourcePageIndex: number },
+  sourceIdentities: readonly TranslationPlanSourceIdentity[]
+): boolean {
+  const sourceIdentity = sourceIdentities.find((identity) => identity.pageId === page.pageId)
+  if (
+    !sourceIdentity ||
+    sourceIdentity.sourceHash !== page.sourceHash ||
+    sourceIdentity.sourcePageIndex !== page.sourcePageIndex
+  ) {
+    throw new Error(`Frozen translation identity is unavailable for page ${page.pageId}.`)
+  }
+  return sourceIdentity.navigationTrusted === true
 }
 
 export async function runTranslationOperation({
@@ -374,7 +393,8 @@ async function buildPlanForBindings(
         runtimePageId,
         sourceHash: pageHash,
         sourcePageIndex: page.pageIndex,
-        revision: page.source.id
+        revision: page.source.id,
+        navigationTrusted: page.source.navigationTrusted === true
       })
     ),
     supportedPages,
@@ -1204,13 +1224,23 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
           if (!record || record.sourcePageIndex === undefined || !planned) {
             throw new Error(`Frozen translation source is unavailable for page ${pageId}.`)
           }
+          const navigationTrusted = navigationTrustForFrozenSource(
+            {
+              pageId,
+              sourceHash: record.sourceHash,
+              sourcePageIndex: record.sourcePageIndex
+            },
+            sourceIdentities
+          )
           const bytes = await translationJobStore.readArtifact(
             jobId,
             record.sourceHash,
             'source.pdf'
           )
           if (!bytes) throw new Error(`Frozen source artifact is missing for page ${pageId}.`)
-          const loaded = await loadSource(bytes)
+          const loaded = await loadSource(bytes, {
+            navigationTrusted
+          })
           const size = loaded.sizes[record.sourcePageIndex]
           if (!size) {
             await loaded.source.pdf.destroy().catch(() => undefined)

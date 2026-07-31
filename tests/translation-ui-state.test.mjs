@@ -21,6 +21,7 @@ let makeManifest
 let matchRecoverableTranslationJob
 let mappedDurablePageIds
 let missingMappedDurablePageIds
+let navigationTrustForFrozenSource
 let optimisticallyInvalidateTranslationMutation
 let runTranslationOperation
 let releaseTranslationOperation
@@ -70,6 +71,7 @@ before(async () => {
     matchRecoverableTranslationJob,
     mappedDurablePageIds,
     missingMappedDurablePageIds,
+    navigationTrustForFrozenSource,
     optimisticallyInvalidateTranslationMutation,
     runTranslationOperation,
     releaseTranslationOperation,
@@ -436,6 +438,40 @@ test('a source identity changed after preflight is rejected before a provider ca
     )
   }
   assert.equal(providerCalls, 0)
+})
+
+test('navigation trust is frozen with the exact source identity', () => {
+  const identity = {
+    pageId: 'durable-page',
+    runtimePageId: 'runtime-page',
+    sourceHash: 'a'.repeat(64),
+    sourcePageIndex: 1,
+    revision: 'trusted-candidate',
+    navigationTrusted: true
+  }
+  assert.equal(
+    navigationTrustForFrozenSource(
+      {
+        pageId: identity.pageId,
+        sourceHash: identity.sourceHash,
+        sourcePageIndex: identity.sourcePageIndex
+      },
+      [identity]
+    ),
+    true
+  )
+  assert.throws(
+    () =>
+      navigationTrustForFrozenSource(
+        {
+          pageId: identity.pageId,
+          sourceHash: 'b'.repeat(64),
+          sourcePageIndex: identity.sourcePageIndex
+        },
+        [identity]
+      ),
+    /frozen translation identity/i
+  )
 })
 
 test('apply recovery bypasses preflight identities and finalizes current candidates without a second batch', async () => {
