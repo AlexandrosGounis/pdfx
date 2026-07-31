@@ -341,7 +341,7 @@ export function TranslationPanel({ job }: TranslationPanelProps): React.JSX.Elem
                 <button
                   type="button"
                   className="btn ghost"
-                  disabled={job.running}
+                  disabled={!job.controls?.canDiscard}
                   onClick={() => void job.discard()}
                 >
                   Delete job record

@@ -7,7 +7,11 @@ import type { DocEntry } from '../types'
 import type { MarkMap } from '../edit/types'
 import { hasAnyValue, type FormValuesBySource } from '../forms/types'
 import type { ElementMap } from '../elements/types'
-import { buildTranslationExportReport, type TranslationExportSnapshot } from '../translation/job'
+import {
+  buildTranslationExportReport,
+  type TranslationExportCapture,
+  type TranslationExportSnapshot
+} from '../translation/job'
 import { canonicalizeJson, sha256 } from '../translation/hash'
 
 const PDFX_FILTER = { name: 'PDFX', extensions: ['pdfx'] }
@@ -19,7 +23,7 @@ export interface TranslationExportBinding {
   captureForExport(
     orderedRuntimePageIds: readonly string[],
     modifiedRuntimePageIds: readonly string[]
-  ): TranslationExportSnapshot | null
+  ): TranslationExportCapture
   validateExport(snapshot: TranslationExportSnapshot): void
   finalizeExport(snapshot: TranslationExportSnapshot, exportHash: string): Promise<void>
 }
@@ -40,6 +44,26 @@ export interface SavedTranslatedExport {
   exportHash: string
 }
 
+export type SavedCapturedTranslationExport =
+  | { kind: 'ordinary'; savedName: string }
+  | ({ kind: 'translated' } & SavedTranslatedExport)
+
+export interface SaveCapturedTranslationExportInput {
+  capture: TranslationExportCapture
+  path: string
+  bytes: Uint8Array
+  writeFile(path: string, bytes: Uint8Array): Promise<string>
+  validate?(snapshot: TranslationExportSnapshot): void | Promise<void>
+  finalize(snapshot: TranslationExportSnapshot, exportHash: string): Promise<void>
+}
+
+export class TranslationExportBlockedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'TranslationExportBlockedError'
+  }
+}
+
 export class TranslationExportProvenanceError extends Error {
   readonly pdfSaved = true
 
@@ -51,6 +75,14 @@ export class TranslationExportProvenanceError extends Error {
   ) {
     super(message, options)
     this.name = 'TranslationExportProvenanceError'
+  }
+}
+
+function assertTranslationExportCaptureWritable(
+  capture: TranslationExportCapture
+): asserts capture is Exclude<TranslationExportCapture, { kind: 'blocked' }> {
+  if (capture.kind === 'blocked') {
+    throw new TranslationExportBlockedError(capture.reason)
   }
 }
 
@@ -110,6 +142,34 @@ export async function saveTranslatedExport({
   }
 }
 
+export async function saveCapturedTranslationExport({
+  capture,
+  path,
+  bytes,
+  writeFile,
+  validate,
+  finalize
+}: SaveCapturedTranslationExportInput): Promise<SavedCapturedTranslationExport> {
+  assertTranslationExportCaptureWritable(capture)
+  if (capture.kind === 'ordinary') {
+    return {
+      kind: 'ordinary',
+      savedName: await writeFile(path, bytes)
+    }
+  }
+  return {
+    kind: 'translated',
+    ...(await saveTranslatedExport({
+      path,
+      bytes,
+      snapshot: capture.snapshot,
+      writeFile,
+      validate,
+      finalize
+    }))
+  }
+}
+
 export function useExport(
   docs: DocEntry[],
   marks: MarkMap,
@@ -143,35 +203,40 @@ export function useExport(
       setBusy(true)
       try {
         const orderedRuntimePageIds = docs.flatMap((doc) => doc.pages.map((page) => page.id))
-        const translationSnapshot =
-          translationExport?.captureForExport(
-            orderedRuntimePageIds,
-            runtimePageIdsModifiedByExport(docs, marks, formValues, elements)
-          ) ?? null
+        const translationCapture = translationExport?.captureForExport(
+          orderedRuntimePageIds,
+          runtimePageIdsModifiedByExport(docs, marks, formValues, elements)
+        ) ?? { kind: 'ordinary' as const }
+        assertTranslationExportCaptureWritable(translationCapture)
         const filename = path.split(/[\\/]/).pop() ?? `untitled.${kind}`
         const filled = await fillDocSources(docs, formValues)
         const documents = await Promise.all(
           docs.map(async (doc) => ({ name: doc.name, pages: await preparePages(doc, filled) }))
         )
         const bytes = await buildPdfx(documents, stripExtension(filename).replace(/\.pdf$/i, ''))
-        if (translationSnapshot && translationExport) {
-          const saved = await saveTranslatedExport({
-            path,
-            bytes,
-            snapshot: translationSnapshot,
-            writeFile: (target, payload) => window.api.writeFile(target, payload),
-            validate: (snapshot) => translationExport.validateExport(snapshot),
-            finalize: (snapshot, exportHash) =>
-              translationExport.finalizeExport(snapshot, exportHash)
-          })
+        const saved = await saveCapturedTranslationExport({
+          capture: translationCapture,
+          path,
+          bytes,
+          writeFile: (target, payload) => window.api.writeFile(target, payload),
+          validate: (snapshot) => translationExport?.validateExport(snapshot),
+          finalize: (snapshot, exportHash) => {
+            if (!translationExport) {
+              throw new Error('Translation export binding is unavailable.')
+            }
+            return translationExport.finalizeExport(snapshot, exportHash)
+          }
+        })
+        if (saved.kind === 'translated') {
           flash(`Saved ${saved.savedName}; translation report ${saved.reportName}`)
         } else {
-          const saved = await window.api.writeFile(path, bytes)
-          flash(`Saved ${saved}`)
+          flash(`Saved ${saved.savedName}`)
         }
       } catch (error) {
         console.error('Export failed', error)
-        if (error instanceof TranslationExportProvenanceError) {
+        if (error instanceof TranslationExportBlockedError) {
+          flash(error.message)
+        } else if (error instanceof TranslationExportProvenanceError) {
           const reportName = error.reportPath.split(/[\\/]/).pop() ?? 'translation report'
           flash(
             `Saved ${error.savedName}, but translation provenance was not finalized. Retry export; expected report ${reportName}`

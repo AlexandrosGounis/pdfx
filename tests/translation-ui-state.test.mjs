@@ -10,7 +10,11 @@ import { createServer } from 'vite'
 
 let server
 let abandonTranslationManifestForPreparationMutation
+let acquireTranslationOperation
+let applyPreparedTranslationJob
 let cancelLatestTranslationJob
+let captureTranslationExportState
+let createTranslationOperationMutex
 let createTranslationJobStore
 let epochBoundManifestCallback
 let makeManifest
@@ -19,6 +23,8 @@ let mappedDurablePageIds
 let missingMappedDurablePageIds
 let optimisticallyInvalidateTranslationMutation
 let runTranslationOperation
+let releaseTranslationOperation
+let saveCapturedTranslationExport
 let settlePreparationMutation
 let translatePageAgainstFrozenSource
 let translationGuaranteeLabels
@@ -56,13 +62,17 @@ before(async () => {
   ))
   ;({
     abandonTranslationManifestForPreparationMutation,
+    acquireTranslationOperation,
     cancelLatestTranslationJob,
+    captureTranslationExportState,
+    createTranslationOperationMutex,
     epochBoundManifestCallback,
     matchRecoverableTranslationJob,
     mappedDurablePageIds,
     missingMappedDurablePageIds,
     optimisticallyInvalidateTranslationMutation,
     runTranslationOperation,
+    releaseTranslationOperation,
     settlePreparationMutation,
     translatePageAgainstFrozenSource,
     translationGuaranteeLabels,
@@ -73,6 +83,12 @@ before(async () => {
     validatedResponseCacheEntry,
     waitForActiveTranslationCancellation
   } = await server.ssrLoadModule('/src/renderer/src/app/useTranslationJob.ts'))
+  ;({ applyPreparedTranslationJob } = await server.ssrLoadModule(
+    '/src/renderer/src/translation/job.ts'
+  ))
+  ;({ saveCapturedTranslationExport } = await server.ssrLoadModule(
+    '/src/renderer/src/app/useExport.ts'
+  ))
 })
 
 after(async () => {
@@ -487,6 +503,155 @@ test('apply recovery bypasses preflight identities and finalizes current candida
   }
 })
 
+test('visible candidates block ordinary export until applied persistence can be retried', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfx-visible-apply-lineage-'))
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:00:00Z'))
+  try {
+    const sourceBytes = new Uint8Array([1, 2, 3])
+    const candidateBytes = new Uint8Array([9, 8, 7])
+    const { candidateHash, ready } = await persistReadyManifest(store, candidateBytes)
+    const enteredPersist = deferred()
+    const releasePersist = deferred()
+    let current = {
+      bytes: sourceBytes,
+      pageIndex: 0,
+      revision: 'source-original'
+    }
+    let visibleAppliedJobId = null
+    let applyBatches = 0
+    let rejectAppliedPersist = true
+    const deps = {
+      async translatePage() {
+        throw new Error('apply must not call the provider')
+      },
+      async buildCandidate() {
+        throw new Error('apply must not rebuild candidates')
+      },
+      async persist(next) {
+        if (next.state !== 'applied') return
+        enteredPersist.resolve()
+        await releasePersist.promise
+        if (rejectAppliedPersist) throw new Error('applied manifest disk rejected')
+      },
+      async applyBatch() {
+        applyBatches += 1
+        current = {
+          bytes: candidateBytes,
+          pageIndex: 0,
+          revision: `candidate:${candidateHash}`
+        }
+      },
+      onCandidatesVisible(next) {
+        visibleAppliedJobId = next.jobId
+      },
+      async readCurrentPage() {
+        return current
+      },
+      artifacts: {
+        async write() {
+          throw new Error('apply must not stage artifacts')
+        },
+        async read(hash, kind) {
+          return hash === candidateHash && kind === 'candidate.pdf' ? candidateBytes : null
+        }
+      }
+    }
+
+    const firstApply = applyPreparedTranslationJob(
+      ready,
+      deps,
+      new AbortController().signal,
+      () => {}
+    )
+    await enteredPersist.promise
+
+    assert.equal(
+      captureTranslationExportState({
+        manifest: ready,
+        visibleAppliedJobId,
+        runtimePageIds: { 'page-1': 'runtime-page-1' },
+        modifiedAfterCheck: new Set(),
+        modifiedRuntimePageIds: [],
+        orderedRuntimePageIds: ['runtime-page-1']
+      }).kind,
+      'blocked'
+    )
+    const unrelated = structuredClone(ready)
+    unrelated.jobId = '11111111-2222-4333-8444-555555555555'
+    assert.equal(
+      captureTranslationExportState({
+        manifest: unrelated,
+        visibleAppliedJobId,
+        runtimePageIds: { 'page-1': 'runtime-page-1' },
+        modifiedAfterCheck: new Set(),
+        modifiedRuntimePageIds: [],
+        orderedRuntimePageIds: ['runtime-page-1']
+      }).kind,
+      'blocked'
+    )
+    assert.deepEqual(translationJobControls(ready, false, true, true), {
+      canCancel: false,
+      canRetry: false,
+      canDiscard: false,
+      canApply: true
+    })
+
+    releasePersist.resolve()
+    await assert.rejects(firstApply, /applied manifest disk rejected/)
+    assert.equal(
+      captureTranslationExportState({
+        manifest: ready,
+        visibleAppliedJobId,
+        runtimePageIds: { 'page-1': 'runtime-page-1' },
+        modifiedAfterCheck: new Set(),
+        modifiedRuntimePageIds: [],
+        orderedRuntimePageIds: ['runtime-page-1']
+      }).kind,
+      'blocked'
+    )
+
+    rejectAppliedPersist = false
+    const applied = await applyPreparedTranslationJob(
+      ready,
+      { ...deps, persist: async () => {} },
+      new AbortController().signal,
+      () => {}
+    )
+    const capture = captureTranslationExportState({
+      manifest: applied,
+      visibleAppliedJobId,
+      runtimePageIds: { 'page-1': 'runtime-page-1' },
+      modifiedAfterCheck: new Set(),
+      modifiedRuntimePageIds: [],
+      orderedRuntimePageIds: ['runtime-page-1']
+    })
+
+    assert.equal(applyBatches, 1)
+    assert.equal(capture.kind, 'translated')
+    assert.equal(capture.snapshot.jobId, ready.jobId)
+    const writes = []
+    let finalized = false
+    const saved = await saveCapturedTranslationExport({
+      capture,
+      path: '/tmp/retried-translation.pdf',
+      bytes: new Uint8Array([4, 5, 6]),
+      async writeFile(target) {
+        writes.push(target)
+        return path.basename(target)
+      },
+      async finalize() {
+        finalized = true
+      }
+    })
+    assert.equal(saved.kind, 'translated')
+    assert.equal(writes.length, 2)
+    assert.match(writes[1], /retried-translation\.pdf\.translation-[a-f0-9]{64}\.json$/)
+    assert.equal(finalized, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('cancel waits for late durable progress, cancels it once, and cleans staged candidates', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfx-task8-cancel-latest-'))
   const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:00:00Z'))
@@ -549,6 +714,62 @@ test('cancel waits for late durable progress, cancels it once, and cleans staged
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('the shared operation mutex lets cancel preempt prepare without racing apply or discard', async () => {
+  const mutex = createTranslationOperationMutex()
+  const preparation = acquireTranslationOperation(mutex, 'prepare')
+  assert.ok(preparation)
+
+  const cancellation = acquireTranslationOperation(mutex, 'cancel')
+  assert.ok(cancellation)
+  releaseTranslationOperation(mutex, preparation)
+  assert.equal(mutex.current, cancellation)
+
+  const enteredPersist = deferred()
+  const releasePersist = deferred()
+  let applyBatches = 0
+  let deletes = 0
+  let candidatesVisible = false
+  const active = manifest()
+  const cancelPromise = cancelLatestTranslationJob(
+    { current: null },
+    {
+      epoch: 1,
+      currentEpoch: () => 1,
+      jobId: active.jobId,
+      pendingOperation: Promise.resolve(),
+      readPersisted: async () => active,
+      persist: async () => {
+        enteredPersist.resolve()
+        await releasePersist.promise
+      }
+    }
+  )
+  await enteredPersist.promise
+
+  const applyLease = acquireTranslationOperation(mutex, 'apply')
+  if (applyLease) {
+    applyBatches += 1
+    candidatesVisible = true
+  }
+  const discardLease = acquireTranslationOperation(mutex, 'discard')
+  if (discardLease) deletes += 1
+
+  assert.equal(applyLease, null)
+  assert.equal(discardLease, null)
+  assert.equal(applyBatches, 0)
+  assert.equal(deletes, 0)
+  assert.equal(candidatesVisible, false)
+
+  releasePersist.resolve()
+  await cancelPromise
+  releaseTranslationOperation(mutex, cancellation)
+
+  const applyAfterCancel = acquireTranslationOperation(mutex, 'apply')
+  assert.ok(applyAfterCancel)
+  assert.equal(acquireTranslationOperation(mutex, 'cancel'), null)
+  releaseTranslationOperation(mutex, applyAfterCancel)
 })
 
 test('cancel accepts an already applied durable manifest without rewriting it', async () => {

@@ -22,10 +22,12 @@ let extractPageSegments
 let loadSource
 let makeManifest
 let mappedDurablePageIds
+let saveCapturedTranslationExport
 let saveTranslatedExport
 let runtimePageIdsModifiedByExport
 let toExportPage
 let TranslationExportProvenanceError
+let TranslationExportBlockedError
 
 const roots = []
 const openedSources = []
@@ -66,8 +68,13 @@ before(async () => {
     captureTranslationExportSnapshot,
     createPageMutationChannel
   } = await server.ssrLoadModule('/src/renderer/src/translation/job.ts'))
-  ;({ runtimePageIdsModifiedByExport, saveTranslatedExport, TranslationExportProvenanceError } =
-    await server.ssrLoadModule('/src/renderer/src/app/useExport.ts'))
+  ;({
+    runtimePageIdsModifiedByExport,
+    saveCapturedTranslationExport,
+    saveTranslatedExport,
+    TranslationExportBlockedError,
+    TranslationExportProvenanceError
+  } = await server.ssrLoadModule('/src/renderer/src/app/useExport.ts'))
   ;({ captureTranslationExportSnapshotForRuntimeMutations, mappedDurablePageIds } =
     await server.ssrLoadModule('/src/renderer/src/app/useTranslationJob.ts'))
   ;({ buildEditOps } = await server.ssrLoadModule('/src/renderer/src/app/ai-bridge/edit-ops.ts'))
@@ -410,6 +417,37 @@ test('the exact PDF bytes are written, rehashed from disk, reported, then finali
   assert.equal(report.exportHash, expectedHash)
   assert.equal(finalized.captured, snapshot)
   assert.equal(finalized.exportHash, expectedHash)
+})
+
+test('a blocked translation capture performs zero file writes', async () => {
+  let writes = 0
+  let finalized = false
+
+  await assert.rejects(
+    saveCapturedTranslationExport({
+      capture: {
+        kind: 'blocked',
+        reason: 'Applied provenance is still being recorded.'
+      },
+      path: '/tmp/must-not-exist.pdf',
+      bytes: new Uint8Array([1, 2, 3]),
+      async writeFile() {
+        writes += 1
+        return 'must-not-exist.pdf'
+      },
+      async finalize() {
+        finalized = true
+      }
+    }),
+    (error) => {
+      assert.equal(error instanceof TranslationExportBlockedError, true)
+      assert.match(error.message, /still being recorded/)
+      return true
+    }
+  )
+
+  assert.equal(writes, 0)
+  assert.equal(finalized, false)
 })
 
 test('a PDF write failure creates no report and never finalizes provenance', async () => {

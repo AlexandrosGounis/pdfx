@@ -21,6 +21,7 @@ export interface TranslationJobDeps {
   buildCandidate(pageId: string, response: TranslatedPageResponse): Promise<CandidateResult>
   persist(manifest: TranslationJobManifest): Promise<void>
   applyBatch(candidates: CandidateResult[], expectedSources: ExpectedPageSource[]): Promise<void>
+  onCandidatesVisible?(manifest: TranslationJobManifest): void
   readCurrentPage(
     pageId: string
   ): Promise<{ bytes: Uint8Array; pageIndex: number; revision: string } | null>
@@ -76,6 +77,11 @@ export interface TranslationExportSnapshot {
   readonly provenanceEpoch: number
   readonly provenanceToken: string
 }
+
+export type TranslationExportCapture =
+  | { readonly kind: 'ordinary' }
+  | { readonly kind: 'translated'; readonly snapshot: TranslationExportSnapshot }
+  | { readonly kind: 'blocked'; readonly reason: string }
 
 export interface TranslationExportReport {
   readonly schema: 1
@@ -660,6 +666,7 @@ export async function applyPreparedTranslationJob(
 
   manifest.state = 'applied'
   manifest.pages = manifest.pages.map((page) => ({ ...page, state: 'accepted' }))
+  deps.onCandidatesVisible?.(cloneManifest(manifest))
   await deps.persist(cloneManifest(manifest))
   onChange(cloneManifest(manifest))
   return cloneManifest(manifest)

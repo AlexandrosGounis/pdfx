@@ -71,6 +71,7 @@ export default function App(): React.JSX.Element {
     docs,
     getOcrWords,
     replacePageSources: collection.replacePageSources,
+    migrateFormValues: formState.migrateSourceValues,
     pageMutations,
     onSelectPage: collection.selectPage
   })

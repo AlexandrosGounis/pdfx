@@ -13,6 +13,7 @@ import {
   runTranslationJob,
   type ExpectedPageSource,
   type PageMutationChannel,
+  type TranslationExportCapture,
   type TranslationExportSnapshot,
   type TranslationJobDeps
 } from '../translation/job'
@@ -31,6 +32,7 @@ import { loadSource } from '../pdfx/source'
 import type { OcrWord } from '../ocr/types'
 import type { DocEntry, PageEntry } from '../types'
 import type { Collection } from './useCollection'
+import type { FormSourceReplacement } from './useFormValues'
 
 export type TranslationPageDisplayState =
   | 'pending'
@@ -96,6 +98,7 @@ export interface UseTranslationJobOptions {
   docs: DocEntry[]
   getOcrWords: (key: string) => OcrWord[] | undefined
   replacePageSources: Collection['replacePageSources']
+  migrateFormValues: (replacements: readonly FormSourceReplacement[]) => void
   pageMutations: PageMutationChannel
   onSelectPage: (docId: string, pageId: string) => void
 }
@@ -120,7 +123,7 @@ export interface TranslationJobView {
   captureForExport(
     orderedRuntimePageIds: readonly string[],
     modifiedRuntimePageIds: readonly string[]
-  ): TranslationExportSnapshot | null
+  ): TranslationExportCapture
   validateExport(snapshot: TranslationExportSnapshot): void
   finalizeExport(snapshot: TranslationExportSnapshot, exportHash: string): Promise<void>
   openPanel(): void
@@ -183,6 +186,21 @@ function pageById(docs: readonly DocEntry[], pageId: string): PageEntry | null {
 
 function docForPage(docs: readonly DocEntry[], pageId: string): DocEntry | null {
   return docs.find((doc) => doc.pages.some((page) => page.id === pageId)) ?? null
+}
+
+export function formValueMigrationsForPageSourceReplacements(
+  docs: readonly DocEntry[],
+  replacements: readonly { pageId: string; source: { id: string } }[]
+): FormSourceReplacement[] {
+  const pages = new Map(docs.flatMap((doc) => doc.pages).map((page) => [page.id, page]))
+  return replacements.map(({ pageId, source }) => {
+    const current = pages.get(pageId)
+    if (!current) throw new Error(`Current page is missing for ${pageId}.`)
+    return {
+      fromSourceId: current.source.id,
+      toSourceId: source.id
+    }
+  })
 }
 
 async function sourceHashesById(docs: readonly DocEntry[]): Promise<Map<string, string>> {
@@ -603,6 +621,68 @@ export interface TranslationExportRuntimeMutationCapture {
   modifiedAfterCheck: Set<string>
 }
 
+export type TranslationExportState = TranslationExportCapture & {
+  readonly modifiedAfterCheck: Set<string>
+}
+
+export function captureTranslationExportState({
+  manifest,
+  visibleAppliedJobId,
+  runtimePageIds,
+  modifiedAfterCheck,
+  modifiedRuntimePageIds,
+  orderedRuntimePageIds,
+  provenanceEpoch
+}: {
+  manifest: TranslationJobManifest | null
+  visibleAppliedJobId: string | null
+  runtimePageIds: Readonly<Record<string, string>>
+  modifiedAfterCheck: ReadonlySet<string>
+  modifiedRuntimePageIds: readonly string[]
+  orderedRuntimePageIds: readonly string[]
+  provenanceEpoch?: number
+}): TranslationExportState {
+  const captured = manifest
+    ? captureTranslationExportSnapshotForRuntimeMutations({
+        manifest,
+        runtimePageIds,
+        modifiedAfterCheck,
+        modifiedRuntimePageIds,
+        orderedRuntimePageIds,
+        provenanceEpoch
+      })
+    : {
+        snapshot: null,
+        modifiedAfterCheck: new Set(modifiedAfterCheck)
+      }
+  if (
+    visibleAppliedJobId &&
+    (manifest?.jobId !== visibleAppliedJobId || manifest.state !== 'applied')
+  ) {
+    return {
+      kind: 'blocked',
+      reason:
+        'Translation candidates are visible, but applied provenance is not recorded. Retry Apply before export.',
+      modifiedAfterCheck: captured.modifiedAfterCheck
+    }
+  }
+  if (!manifest || manifest.state !== 'applied') {
+    return { kind: 'ordinary', modifiedAfterCheck: captured.modifiedAfterCheck }
+  }
+  if (!captured.snapshot) {
+    return {
+      kind: 'blocked',
+      reason: 'Applied translation provenance is unavailable. Export was blocked.',
+      modifiedAfterCheck: captured.modifiedAfterCheck
+    }
+  }
+  return {
+    kind: 'translated',
+    snapshot: captured.snapshot,
+    modifiedAfterCheck: captured.modifiedAfterCheck
+  }
+}
+
 export function captureTranslationExportSnapshotForRuntimeMutations({
   manifest,
   runtimePageIds,
@@ -649,6 +729,39 @@ export function epochBoundManifestCallback(
 
 export interface TranslationCancellationCoordination {
   current: Promise<TranslationJobManifest | null> | null
+}
+
+export type TranslationOperationKind = 'prepare' | 'apply' | 'cancel' | 'discard'
+
+export interface TranslationOperationLease {
+  readonly kind: TranslationOperationKind
+  readonly token: symbol
+}
+
+export interface TranslationOperationMutex {
+  current: TranslationOperationLease | null
+}
+
+export function createTranslationOperationMutex(): TranslationOperationMutex {
+  return { current: null }
+}
+
+export function acquireTranslationOperation(
+  mutex: TranslationOperationMutex,
+  kind: TranslationOperationKind
+): TranslationOperationLease | null {
+  const active = mutex.current
+  if (active && !(kind === 'cancel' && active.kind === 'prepare')) return null
+  const lease = { kind, token: Symbol(kind) }
+  mutex.current = lease
+  return lease
+}
+
+export function releaseTranslationOperation(
+  mutex: TranslationOperationMutex,
+  lease: TranslationOperationLease
+): void {
+  if (mutex.current === lease) mutex.current = null
 }
 
 export function waitForActiveTranslationCancellation(
@@ -852,13 +965,14 @@ export async function settlePreparationMutation({
 export function translationJobControls(
   manifest: TranslationJobManifest,
   running: boolean,
-  resumable = true
+  resumable = true,
+  visibleAppliedLineage = false
 ): TranslationJobControls {
   const terminal = manifest.state === 'applied' || manifest.state === 'cancelled'
   return {
-    canCancel: resumable && !terminal,
+    canCancel: resumable && !terminal && !visibleAppliedLineage,
     canRetry: resumable && !running && manifest.state === 'failed',
-    canDiscard: !running && manifest.state !== 'applied',
+    canDiscard: !running && manifest.state !== 'applied' && !visibleAppliedLineage,
     canApply: resumable && !running && manifest.state === 'ready'
   }
 }
@@ -896,20 +1010,24 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
   const [focusedIssue, setFocusedIssue] = useState<TranslationIssueFocus | null>(null)
   const [attempts, setAttempts] = useState<Record<string, number>>({})
   const [modifiedAfterCheck, setModifiedAfterCheck] = useState<Set<string>>(new Set())
+  const [visibleAppliedJobId, setVisibleAppliedJobId] = useState<string | null>(null)
 
   const mountedRef = useRef(false)
   const docsRef = useRef(options.docs)
   const getOcrWordsRef = useRef(options.getOcrWords)
   const replacePageSourcesRef = useRef(options.replacePageSources)
+  const migrateFormValuesRef = useRef(options.migrateFormValues)
   const selectPageRef = useRef(options.onSelectPage)
   const manifestRef = useRef<TranslationJobManifest | null>(null)
   const runtimePageIdsRef = useRef<Record<string, string>>({})
   const activePlanRef = useRef<TranslationDocumentPlan | null>(null)
   const activeSourceIdentitiesRef = useRef<TranslationPlanSourceIdentity[]>([])
   const modifiedAfterCheckRef = useRef<Set<string>>(new Set())
+  const visibleAppliedJobIdRef = useRef<string | null>(null)
   const operationControllerRef = useRef<AbortController | null>(null)
   const operationPromiseRef = useRef<Promise<void> | null>(null)
   const cancellationRef = useRef<TranslationCancellationCoordination>({ current: null })
+  const operationMutexRef = useRef<TranslationOperationMutex>(createTranslationOperationMutex())
   const operationIdRef = useRef(0)
   const recoveryIdRef = useRef(0)
   const preflightIdRef = useRef(0)
@@ -919,6 +1037,7 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
   docsRef.current = options.docs
   getOcrWordsRef.current = options.getOcrWords
   replacePageSourcesRef.current = options.replacePageSources
+  migrateFormValuesRef.current = options.migrateFormValues
   selectPageRef.current = options.onSelectPage
   const pageTopology = canonicalizeJson(
     options.docs.flatMap((doc) =>
@@ -1117,8 +1236,13 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
         persist(next) {
           return translationJobStore.writeManifest(next)
         },
+        onCandidatesVisible(next) {
+          visibleAppliedJobIdRef.current = next.jobId
+          if (mountedRef.current) setVisibleAppliedJobId(next.jobId)
+        },
         async applyBatch(candidates, expectedSources) {
           const loaded: Awaited<ReturnType<typeof loadSource>>[] = []
+          let ownershipTransferred = false
           try {
             for (const candidate of candidates) {
               loaded.push(await loadSource(candidate.bytes))
@@ -1138,14 +1262,24 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
               }
               return { ...expected, pageId: runtimePageId }
             })
+            const formValueMigrations = formValueMigrationsForPageSourceReplacements(
+              docsRef.current,
+              replacements
+            )
             replacePageSourcesRef.current(replacements, {
               expectedSources: runtimeExpected,
               emitMutation: false
             })
+            ownershipTransferred = true
+            visibleAppliedJobIdRef.current = jobId
+            if (mountedRef.current) setVisibleAppliedJobId(jobId)
+            migrateFormValuesRef.current(formValueMigrations)
           } catch (cause) {
-            await Promise.all(
-              loaded.map(({ source }) => source.pdf.destroy().catch(() => undefined))
-            )
+            if (!ownershipTransferred) {
+              await Promise.all(
+                loaded.map(({ source }) => source.pdf.destroy().catch(() => undefined))
+              )
+            }
             throw cause
           }
         },
@@ -1178,8 +1312,18 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
     async (
       incoming: TranslationJobManifest,
       built: BuiltPlan,
-      operation: 'prepare' | 'apply'
+      operation: 'prepare' | 'apply',
+      reservedLease?: TranslationOperationLease
     ): Promise<void> => {
+      const operationLease =
+        reservedLease ?? acquireTranslationOperation(operationMutexRef.current, operation)
+      if (
+        !operationLease ||
+        operationLease.kind !== operation ||
+        operationMutexRef.current.current !== operationLease
+      ) {
+        return
+      }
       const operationId = ++operationIdRef.current
       const controller = new AbortController()
       operationControllerRef.current?.abort()
@@ -1250,8 +1394,12 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
       }
       const promise = execute()
       operationPromiseRef.current = promise
-      await promise
-      if (operationPromiseRef.current === promise) operationPromiseRef.current = null
+      try {
+        await promise
+      } finally {
+        if (operationPromiseRef.current === promise) operationPromiseRef.current = null
+        releaseTranslationOperation(operationMutexRef.current, operationLease)
+      }
     },
     [acceptManifest, createDeps, refreshRecoverableJobs]
   )
@@ -1269,6 +1417,8 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
       setError(configError)
       return
     }
+    const operationLease = acquireTranslationOperation(operationMutexRef.current, 'prepare')
+    if (!operationLease) return
     try {
       const built = await runPreflight()
       if (built.reviewPages > 0) {
@@ -1285,9 +1435,11 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
         now: new Date()
       })
       setAttempts({})
-      await runOperation(next, built, 'prepare')
+      await runOperation(next, built, 'prepare', operationLease)
     } catch (cause) {
       if (mountedRef.current) setError(errorMessage(cause))
+    } finally {
+      releaseTranslationOperation(operationMutexRef.current, operationLease)
     }
   }, [config, configError, runOperation, runPreflight, targetLanguage])
 
@@ -1306,6 +1458,8 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
         setError(configError)
         return
       }
+      const operationLease = acquireTranslationOperation(operationMutexRef.current, 'prepare')
+      if (!operationLease) return
       try {
         const built = await runPreflight(
           bindingsForRecovery(recoverable.manifest, recoverable.match),
@@ -1316,9 +1470,11 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
         }
         setTargetLanguageState(recoverable.manifest.targetLanguage)
         setAttempts({})
-        await runOperation(recoverable.manifest, built, 'prepare')
+        await runOperation(recoverable.manifest, built, 'prepare', operationLease)
       } catch (cause) {
         if (mountedRef.current) setError(errorMessage(cause))
+      } finally {
+        releaseTranslationOperation(operationMutexRef.current, operationLease)
       }
     },
     [configError, recoverableJobs, runOperation, runPreflight]
@@ -1327,6 +1483,8 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
   const retryFailed = useCallback(async (): Promise<void> => {
     const current = manifestRef.current
     if (!current) return
+    const operationLease = acquireTranslationOperation(operationMutexRef.current, 'prepare')
+    if (!operationLease) return
     try {
       const bindings = current.pages.map(({ pageId }) => ({
         manifestPageId: pageId,
@@ -1336,9 +1494,11 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
       if (built.reviewPages > 0 || built.plan.sourceHash !== current.sourceHash) {
         throw new Error('The current pages no longer match the frozen translation source.')
       }
-      await runOperation(current, built, 'prepare')
+      await runOperation(current, built, 'prepare', operationLease)
     } catch (cause) {
       if (mountedRef.current) setError(errorMessage(cause))
+    } finally {
+      releaseTranslationOperation(operationMutexRef.current, operationLease)
     }
   }, [runOperation, runPreflight])
 
@@ -1365,8 +1525,17 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
     }
     const current = manifestRef.current
     if (!current || current.state === 'applied' || current.state === 'cancelled') return
+    if (visibleAppliedJobIdRef.current === current.jobId) {
+      if (mountedRef.current) {
+        setError('Apply changed visible pages. Retry Apply before cancelling this job.')
+      }
+      return
+    }
+    const operationLease = acquireTranslationOperation(operationMutexRef.current, 'cancel')
+    if (!operationLease) return
     const operationId = ++operationIdRef.current
     operationControllerRef.current?.abort()
+    if (mountedRef.current) setRunning(true)
     try {
       const next = await cancelLatestTranslationJob(cancellationRef.current, {
         epoch: operationId,
@@ -1386,13 +1555,26 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
       }
     } finally {
       if (mountedRef.current && operationId === operationIdRef.current) setRunning(false)
+      releaseTranslationOperation(operationMutexRef.current, operationLease)
     }
   }, [acceptManifest, refreshRecoverableJobs])
 
   const discard = useCallback(
     async (jobId?: string): Promise<void> => {
       const target = jobId ?? manifestRef.current?.jobId
-      if (!target || running) return
+      if (!target) return
+      if (
+        visibleAppliedJobIdRef.current === target ||
+        (manifestRef.current?.jobId === target && manifestRef.current.state === 'applied')
+      ) {
+        if (mountedRef.current) {
+          setError('Visible translated pages require a completed provenance export.')
+        }
+        return
+      }
+      const operationLease = acquireTranslationOperation(operationMutexRef.current, 'discard')
+      if (!operationLease) return
+      if (mountedRef.current) setRunning(true)
       try {
         await translationJobStore.delete(target)
         if (manifestRef.current?.jobId === target) {
@@ -1402,6 +1584,8 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
           activeSourceIdentitiesRef.current = []
           provenanceEpochRef.current++
           modifiedAfterCheckRef.current = new Set()
+          visibleAppliedJobIdRef.current = null
+          if (mountedRef.current) setVisibleAppliedJobId(null)
           if (mountedRef.current) {
             setFocusedIssue(null)
             setAttempts({})
@@ -1411,9 +1595,12 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
         await refreshRecoverableJobs()
       } catch (cause) {
         if (mountedRef.current) setError(errorMessage(cause))
+      } finally {
+        if (mountedRef.current) setRunning(false)
+        releaseTranslationOperation(operationMutexRef.current, operationLease)
       }
     },
-    [acceptManifest, refreshRecoverableJobs, running]
+    [acceptManifest, refreshRecoverableJobs]
   )
 
   const focusIssue = useCallback((pageId: string, issueCode?: string): void => {
@@ -1534,8 +1721,16 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
     [manifest]
   )
   const controls = useMemo(
-    () => (manifest ? translationJobControls(manifest, running) : null),
-    [manifest, running]
+    () =>
+      manifest
+        ? translationJobControls(
+            manifest,
+            running,
+            true,
+            visibleAppliedJobId === manifest.jobId && manifest.state !== 'applied'
+          )
+        : null,
+    [manifest, running, visibleAppliedJobId]
   )
   const provenanceByPageId = useMemo(() => {
     if (!manifest) return {}
@@ -1552,26 +1747,26 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
     (
       orderedRuntimePageIds: readonly string[],
       modifiedRuntimePageIds: readonly string[]
-    ): TranslationExportSnapshot | null => {
+    ): TranslationExportCapture => {
       const current = manifestRef.current
-      if (!current) return null
-      let captured = captureTranslationExportSnapshotForRuntimeMutations({
+      let captured = captureTranslationExportState({
         manifest: current,
+        visibleAppliedJobId: visibleAppliedJobIdRef.current,
         runtimePageIds: { ...runtimePageIdsRef.current },
         modifiedAfterCheck: new Set(modifiedAfterCheckRef.current),
         modifiedRuntimePageIds: [...modifiedRuntimePageIds],
         orderedRuntimePageIds: [...orderedRuntimePageIds],
         provenanceEpoch: provenanceEpochRef.current
       })
-      if (!captured.snapshot) return null
       if (captured.modifiedAfterCheck.size !== modifiedAfterCheckRef.current.size) {
         modifiedAfterCheckRef.current = captured.modifiedAfterCheck
         provenanceEpochRef.current++
         if (mountedRef.current) {
           setModifiedAfterCheck(new Set(captured.modifiedAfterCheck))
         }
-        captured = captureTranslationExportSnapshotForRuntimeMutations({
+        captured = captureTranslationExportState({
           manifest: current,
+          visibleAppliedJobId: visibleAppliedJobIdRef.current,
           runtimePageIds: { ...runtimePageIdsRef.current },
           modifiedAfterCheck: captured.modifiedAfterCheck,
           modifiedRuntimePageIds: [],
@@ -1579,7 +1774,12 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
           provenanceEpoch: provenanceEpochRef.current
         })
       }
-      return captured.snapshot
+      if (captured.kind === 'translated') {
+        return { kind: 'translated', snapshot: captured.snapshot }
+      }
+      return captured.kind === 'blocked'
+        ? { kind: 'blocked', reason: captured.reason }
+        : { kind: 'ordinary' }
     },
     []
   )
@@ -1613,7 +1813,9 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
         activeSourceIdentitiesRef.current = []
         provenanceEpochRef.current++
         modifiedAfterCheckRef.current = new Set()
+        visibleAppliedJobIdRef.current = null
         if (mountedRef.current) {
+          setVisibleAppliedJobId(null)
           setModifiedAfterCheck(new Set())
           setFocusedIssue(null)
           setAttempts({})
