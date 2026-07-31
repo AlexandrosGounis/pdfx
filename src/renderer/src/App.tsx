@@ -170,7 +170,8 @@ export default function App(): React.JSX.Element {
     formState.values,
     elementState.elements,
     setBusy,
-    flash
+    flash,
+    translation
   )
   const { addFiles, openViaDialog, addPagesToDoc, handleExternalDropFiles } = useImport(
     collection,

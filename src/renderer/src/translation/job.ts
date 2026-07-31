@@ -49,6 +49,52 @@ export interface PageMutationChannel {
   subscribe(listener: (event: PageMutationEvent) => void): () => void
 }
 
+export type TranslationExportIssueCode =
+  | TranslationIssue['code']
+  | 'unmapped-export-page'
+  | 'duplicate-export-page'
+  | 'export-page-set-changed'
+  | 'export-page-order-changed'
+
+export interface TranslationExportSnapshotPage {
+  readonly exportPage: number
+  readonly sourceHash: string | null
+  readonly sourcePageIndex: number | null
+  readonly candidateHash: string | null
+  readonly pdfStructure: 'passed' | 'not-checked'
+  readonly issues: readonly TranslationExportIssueCode[]
+}
+
+export interface TranslationExportSnapshot {
+  readonly schema: 1
+  readonly jobId: string
+  readonly sourceHash: string
+  readonly guarantees: Readonly<TranslationGuarantees>
+  readonly issues: readonly TranslationExportIssueCode[]
+  readonly pages: readonly TranslationExportSnapshotPage[]
+  readonly appliedManifest: TranslationJobManifest
+  readonly provenanceEpoch: number
+  readonly provenanceToken: string
+}
+
+export interface TranslationExportReport {
+  readonly schema: 1
+  readonly kind: 'pdfx-translation-export'
+  readonly sourceHash: string
+  readonly exportHash: string
+  readonly guarantees: Readonly<TranslationGuarantees>
+  readonly issues: readonly TranslationExportIssueCode[]
+  readonly pages: readonly TranslationExportSnapshotPage[]
+}
+
+export interface CaptureTranslationExportSnapshotInput {
+  manifest: TranslationJobManifest
+  runtimePageIds: Readonly<Record<string, string>>
+  modifiedAfterCheck: ReadonlySet<string>
+  orderedRuntimePageIds: readonly string[]
+  provenanceEpoch?: number
+}
+
 function cloneIssue(issue: TranslationIssue): TranslationIssue {
   return { ...issue }
 }
@@ -667,6 +713,186 @@ export function invalidateTranslationManifestForPages(
     }
   }
   return manifest
+}
+
+function freezeManifest(manifest: TranslationJobManifest): TranslationJobManifest {
+  Object.freeze(manifest.guarantees)
+  for (const page of manifest.pages) {
+    for (const issue of page.issues) Object.freeze(issue)
+    Object.freeze(page.issues)
+    Object.freeze(page)
+  }
+  Object.freeze(manifest.pages)
+  return Object.freeze(manifest)
+}
+
+function freezeExportPage(page: TranslationExportSnapshotPage): TranslationExportSnapshotPage {
+  Object.freeze(page.issues)
+  return Object.freeze(page)
+}
+
+function uniqueIssueCodes(
+  issueCodes: readonly TranslationExportIssueCode[]
+): TranslationExportIssueCode[] {
+  return [...new Set(issueCodes)]
+}
+
+export function captureTranslationExportSnapshot({
+  manifest: incoming,
+  runtimePageIds,
+  modifiedAfterCheck,
+  orderedRuntimePageIds,
+  provenanceEpoch = 0
+}: CaptureTranslationExportSnapshotInput): TranslationExportSnapshot | null {
+  if (incoming.state !== 'applied') return null
+
+  const manifest = freezeManifest(cloneManifest(incoming))
+  const durableByRuntime = new Map<string, string>()
+  const ambiguousRuntimeIds = new Set<string>()
+  for (const [durablePageId, runtimePageId] of Object.entries(runtimePageIds)) {
+    if (durableByRuntime.has(runtimePageId)) ambiguousRuntimeIds.add(runtimePageId)
+    else durableByRuntime.set(runtimePageId, durablePageId)
+  }
+  const recordsById = new Map(manifest.pages.map((page) => [page.pageId, page]))
+  const seenDurableIds = new Set<string>()
+  const pages = orderedRuntimePageIds.map((runtimePageId, index) => {
+    const durablePageId = durableByRuntime.get(runtimePageId)
+    const record = durablePageId ? recordsById.get(durablePageId) : undefined
+    const duplicate =
+      ambiguousRuntimeIds.has(runtimePageId) ||
+      (durablePageId !== undefined && seenDurableIds.has(durablePageId))
+    if (durablePageId) seenDurableIds.add(durablePageId)
+    const modified =
+      durablePageId !== undefined &&
+      (modifiedAfterCheck.has(durablePageId) ||
+        Boolean(record?.issues.some(({ code }) => code === 'modified-after-check')))
+    const issues: TranslationExportIssueCode[] = record
+      ? record.issues.map(({ code }) => code)
+      : ['unmapped-export-page']
+    if (duplicate) issues.push('duplicate-export-page')
+    if (modified && !issues.includes('modified-after-check')) {
+      issues.push('modified-after-check')
+    }
+    const checked =
+      Boolean(record?.candidateHash) &&
+      !duplicate &&
+      !modified &&
+      incoming.guarantees.pdfStructure === 'passed'
+    return freezeExportPage({
+      exportPage: index + 1,
+      sourceHash: record?.sourceHash ?? null,
+      sourcePageIndex: record?.sourcePageIndex ?? null,
+      candidateHash: record?.candidateHash ?? null,
+      pdfStructure: checked ? 'passed' : 'not-checked',
+      issues: uniqueIssueCodes(issues)
+    })
+  })
+  const pageSetChanged =
+    orderedRuntimePageIds.length !== manifest.pages.length ||
+    new Set(orderedRuntimePageIds).size !== orderedRuntimePageIds.length ||
+    seenDurableIds.size !== manifest.pages.length ||
+    pages.some(({ sourceHash }) => sourceHash === null)
+  const expectedRuntimeOrder = manifest.pages.map((page) => runtimePageIds[page.pageId])
+  const pageOrderChanged =
+    !pageSetChanged &&
+    expectedRuntimeOrder.some(
+      (runtimePageId, index) => runtimePageId !== orderedRuntimePageIds[index]
+    )
+  const issues = uniqueIssueCodes([
+    ...pages.flatMap((page) => page.issues),
+    ...(pageSetChanged ? (['export-page-set-changed'] as const) : []),
+    ...(pageOrderChanged ? (['export-page-order-changed'] as const) : [])
+  ])
+  const provenanceInvalid =
+    pageSetChanged ||
+    pageOrderChanged ||
+    pages.some(({ pdfStructure }) => pdfStructure !== 'passed')
+  const guarantees = Object.freeze({
+    pdfStructure: provenanceInvalid ? ('not-checked' as const) : manifest.guarantees.pdfStructure,
+    layout: provenanceInvalid ? ('not-checked' as const) : manifest.guarantees.layout,
+    linguistic: manifest.guarantees.linguistic
+  })
+  const provenanceToken = canonicalizeJson({
+    jobId: manifest.jobId,
+    sourceHash: manifest.sourceHash,
+    guarantees,
+    issues,
+    pages
+  })
+
+  Object.freeze(pages)
+  Object.freeze(issues)
+  return Object.freeze({
+    schema: 1 as const,
+    jobId: manifest.jobId,
+    sourceHash: manifest.sourceHash,
+    guarantees,
+    issues,
+    pages,
+    appliedManifest: manifest,
+    provenanceEpoch,
+    provenanceToken
+  })
+}
+
+export function buildTranslationExportReport(
+  snapshot: TranslationExportSnapshot,
+  exportHash: string
+): TranslationExportReport {
+  if (!SHA256.test(exportHash)) throw new Error('Translation export hash is invalid')
+  const guarantees = Object.freeze({ ...snapshot.guarantees })
+  const issues = Object.freeze([...snapshot.issues])
+  const pages = Object.freeze(
+    snapshot.pages.map((page) =>
+      freezeExportPage({
+        ...page,
+        issues: [...page.issues]
+      })
+    )
+  )
+  return Object.freeze({
+    schema: 1 as const,
+    kind: 'pdfx-translation-export' as const,
+    sourceHash: snapshot.sourceHash,
+    exportHash,
+    guarantees,
+    issues,
+    pages
+  })
+}
+
+export function assertTranslationExportSnapshotCurrent(
+  captured: TranslationExportSnapshot,
+  current: TranslationExportSnapshot | null
+): void {
+  if (
+    !current ||
+    current.jobId !== captured.jobId ||
+    current.provenanceEpoch !== captured.provenanceEpoch ||
+    current.provenanceToken !== captured.provenanceToken
+  ) {
+    throw new Error('Translation provenance changed during export.')
+  }
+}
+
+export async function recordSuccessfulTranslationExport(
+  snapshot: TranslationExportSnapshot,
+  exportHash: string,
+  persist: (manifest: TranslationJobManifest) => Promise<void>
+): Promise<TranslationJobManifest> {
+  if (!SHA256.test(exportHash)) throw new Error('Translation export hash is invalid')
+  if (
+    snapshot.appliedManifest.state !== 'applied' ||
+    snapshot.appliedManifest.jobId !== snapshot.jobId
+  ) {
+    throw new Error('Translation export snapshot is not an applied job')
+  }
+  const finalized = {
+    ...cloneManifest(snapshot.appliedManifest),
+    exportHash
+  }
+  await persist(finalized)
+  return cloneManifest(finalized)
 }
 
 export function createPageMutationChannel(): PageMutationChannel {

@@ -52,6 +52,32 @@ yarn build:mac    # build:win for windows, build:linux for linux
 
 _The AI assistant needs a provider API key: copy `.dev.vars.example` to `.dev.vars`, and set your key (Google, Anthropic, or OpenAI)._
 
+## Reliable PDF translation boundary
+
+Reliable translation jobs are available in the native desktop build. The supported MVP envelope
+is text-native PDFs with an extractable text layer. OCR and scanned-page translation are outside
+that guarantee.
+
+- PDF structure invariants are checked automatically before a translated candidate can be
+  applied.
+- Raster artwork comparison is advisory. A warning calls for visual review; it is not a proof
+  that artwork is unchanged.
+- Linguistic correctness is not automatically verified. The export report says
+  `not-reviewed` unless a separate human review is recorded.
+- Incomplete local staging expires after 24 hours. Provider responses and candidate PDFs remain
+  private staging artifacts until apply, cancel, discard, expiry, or successful export cleanup.
+
+After a native translated export, PDFx writes a minimal provenance report beside the PDF. Its
+name is `<export path>.translation-<full PDF SHA-256>.json`. The report contains hashes and QA
+states, not source text, prompts, provider responses, file paths, or page runtime identifiers.
+It identifies the exact bytes written to the PDF and keeps each candidate hash as historical
+provenance. It does not prove authorship or authenticity.
+
+The PDF is written first, then the report, then the lightweight job manifest is finalized and
+removed. If the PDF succeeds but report writing or finalization fails, PDFx reports partial
+success and retains the manifest for retry or 24-hour expiry. An ordinary web export is
+unchanged because durable translation-job provenance is unavailable in the web build.
+
 ## License
 
 MIT

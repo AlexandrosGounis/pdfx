@@ -32,6 +32,17 @@ the headless translation regression corpus before they become blocking.
   previous PDFx pass must remain readable by the next pass.
 - Preserve page boxes, orientation, ordering, links, numbers, citations, bullets, heading
   hierarchy, and non-text artwork during translation and export.
+- Resume interrupted translation only from hash-attested artifacts on durable storage. A fresh
+  store, runner, plan, runtime page mapping, and candidate builder must not call the provider
+  again for pages whose response and candidate were persisted before the interruption.
+- Bind structural QA to an immutable export snapshot. Any later page edit, addition, removal,
+  duplication, mapping loss, or reordering must remove an aggregate `pdfStructure: passed`
+  claim.
+- Hash the exact `Uint8Array` written as the exported PDF. Write its content-addressed,
+  privacy-minimal provenance sidecar only after the PDF succeeds, and finalize staging only
+  after the sidecar succeeds.
+- Treat PDF-only success honestly. A sidecar or finalization failure after PDF write must retain
+  the lightweight manifest for retry or expiry and must not claim provenance was finalized.
 
 ## Required workflow for every reported defect
 
@@ -54,7 +65,9 @@ the headless translation regression corpus before they become blocking.
    loaded the latest code.
 7. Render every output page to PNG and inspect the complete document. Compare the reported areas
    against the source and use bounding-box extraction for overlaps or alignment defects.
-8. Deliver the verified PDF and commit the implementation together with its regression test.
+8. For reliable translation changes, force one restart after a persisted intermediate page,
+   resume with a fresh store and runner, then verify the exported PDF hash against its sidecar.
+9. Deliver the verified PDF and commit the implementation together with its regression test.
 
 If the external translation service is unavailable, stop after two or three varied attempts.
 Repairing an already translated artifact may unblock delivery, but it does not replace the

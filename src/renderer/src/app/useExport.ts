@@ -7,11 +7,84 @@ import type { DocEntry } from '../types'
 import type { MarkMap } from '../edit/types'
 import type { FormValuesBySource } from '../forms/types'
 import type { ElementMap } from '../elements/types'
+import { buildTranslationExportReport, type TranslationExportSnapshot } from '../translation/job'
+import { canonicalizeJson, sha256 } from '../translation/hash'
 
 const PDFX_FILTER = { name: 'PDFX', extensions: ['pdfx'] }
 const PDF_FILTER = { name: 'PDF', extensions: ['pdf'] }
 const ZIP_FILTER = { name: 'ZIP', extensions: ['zip'] }
 const ILLEGAL_FILENAME_CHARS = /[\\/:*?"<>|]/g
+
+export interface TranslationExportBinding {
+  captureForExport(orderedRuntimePageIds: readonly string[]): TranslationExportSnapshot | null
+  validateExport(snapshot: TranslationExportSnapshot): void
+  finalizeExport(snapshot: TranslationExportSnapshot, exportHash: string): Promise<void>
+}
+
+export interface SaveTranslatedExportInput {
+  path: string
+  bytes: Uint8Array
+  snapshot: TranslationExportSnapshot
+  writeFile(path: string, bytes: Uint8Array): Promise<string>
+  validate?(snapshot: TranslationExportSnapshot): void | Promise<void>
+  finalize(snapshot: TranslationExportSnapshot, exportHash: string): Promise<void>
+}
+
+export interface SavedTranslatedExport {
+  savedName: string
+  reportName: string
+  reportPath: string
+  exportHash: string
+}
+
+export class TranslationExportProvenanceError extends Error {
+  readonly pdfSaved = true
+
+  constructor(
+    message: string,
+    readonly savedName: string,
+    readonly reportPath: string,
+    options?: ErrorOptions
+  ) {
+    super(message, options)
+    this.name = 'TranslationExportProvenanceError'
+  }
+}
+
+function translationReportPath(path: string, exportHash: string): string {
+  return `${path}.translation-${exportHash}.json`
+}
+
+export async function saveTranslatedExport({
+  path,
+  bytes,
+  snapshot,
+  writeFile,
+  validate,
+  finalize
+}: SaveTranslatedExportInput): Promise<SavedTranslatedExport> {
+  const exportHash = await sha256(bytes)
+  const savedName = await writeFile(path, bytes)
+  const reportPath = translationReportPath(path, exportHash)
+  try {
+    await validate?.(snapshot)
+    const report = buildTranslationExportReport(snapshot, exportHash)
+    const reportBytes = new TextEncoder().encode(canonicalizeJson(report))
+    const reportName = await writeFile(reportPath, reportBytes)
+    await validate?.(snapshot)
+    await finalize(snapshot, exportHash)
+    return { savedName, reportName, reportPath, exportHash }
+  } catch (cause) {
+    throw new TranslationExportProvenanceError(
+      `PDF saved, but translation provenance was not finalized: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+      savedName,
+      reportPath,
+      { cause }
+    )
+  }
+}
 
 export function useExport(
   docs: DocEntry[],
@@ -19,7 +92,8 @@ export function useExport(
   formValues: FormValuesBySource,
   elements: ElementMap,
   setBusy: (busy: boolean) => void,
-  flash: (message: string) => void
+  flash: (message: string) => void,
+  translationExport?: TranslationExportBinding
 ) {
   const preparePages = useCallback(
     (doc: DocEntry, filled: Map<string, Uint8Array>) =>
@@ -44,22 +118,46 @@ export function useExport(
       if (!path) return
       setBusy(true)
       try {
+        const translationSnapshot =
+          translationExport?.captureForExport(
+            docs.flatMap((doc) => doc.pages.map((page) => page.id))
+          ) ?? null
         const filename = path.split(/[\\/]/).pop() ?? `untitled.${kind}`
         const filled = await fillDocSources(docs, formValues)
         const documents = await Promise.all(
           docs.map(async (doc) => ({ name: doc.name, pages: await preparePages(doc, filled) }))
         )
         const bytes = await buildPdfx(documents, stripExtension(filename).replace(/\.pdf$/i, ''))
-        const saved = await window.api.writeFile(path, bytes)
-        flash(`Saved ${saved}`)
+        if (translationSnapshot && translationExport) {
+          const saved = await saveTranslatedExport({
+            path,
+            bytes,
+            snapshot: translationSnapshot,
+            writeFile: (target, payload) => window.api.writeFile(target, payload),
+            validate: (snapshot) => translationExport.validateExport(snapshot),
+            finalize: (snapshot, exportHash) =>
+              translationExport.finalizeExport(snapshot, exportHash)
+          })
+          flash(`Saved ${saved.savedName}; translation report ${saved.reportName}`)
+        } else {
+          const saved = await window.api.writeFile(path, bytes)
+          flash(`Saved ${saved}`)
+        }
       } catch (error) {
         console.error('Export failed', error)
-        flash('Export failed')
+        if (error instanceof TranslationExportProvenanceError) {
+          const reportName = error.reportPath.split(/[\\/]/).pop() ?? 'translation report'
+          flash(
+            `Saved ${error.savedName}, but translation provenance was not finalized. Retry export; expected report ${reportName}`
+          )
+        } else {
+          flash('Export failed')
+        }
       } finally {
         setBusy(false)
       }
     },
-    [docs, preparePages, formValues, flash, setBusy]
+    [docs, preparePages, formValues, flash, setBusy, translationExport]
   )
 
   const exportZip = useCallback(async () => {

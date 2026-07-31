@@ -5,11 +5,15 @@ import { buildPageCandidate } from '../translation/candidate'
 import { canonicalizeJson, sha256 } from '../translation/hash'
 import {
   applyPreparedTranslationJob,
+  assertTranslationExportSnapshotCurrent,
   cancelTranslationJob,
+  captureTranslationExportSnapshot,
   invalidateTranslationManifestForPages,
+  recordSuccessfulTranslationExport,
   runTranslationJob,
   type ExpectedPageSource,
   type PageMutationChannel,
+  type TranslationExportSnapshot,
   type TranslationJobDeps
 } from '../translation/job'
 import { translationJobStore } from '../translation/job-store-client'
@@ -109,6 +113,9 @@ export interface TranslationJobView {
   focusedIssue: TranslationIssueFocus | null
   provenanceByPageId: Readonly<Record<string, TranslationPageProvenance>>
   modifiedAfterCheck: ReadonlySet<string>
+  captureForExport(orderedRuntimePageIds: readonly string[]): TranslationExportSnapshot | null
+  validateExport(snapshot: TranslationExportSnapshot): void
+  finalizeExport(snapshot: TranslationExportSnapshot, exportHash: string): Promise<void>
   openPanel(): void
   closePanel(): void
   setTargetLanguage(language: string): void
@@ -685,17 +692,33 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
   const runtimePageIdsRef = useRef<Record<string, string>>({})
   const activePlanRef = useRef<TranslationDocumentPlan | null>(null)
   const activeSourceIdentitiesRef = useRef<TranslationPlanSourceIdentity[]>([])
+  const modifiedAfterCheckRef = useRef<Set<string>>(new Set())
   const operationControllerRef = useRef<AbortController | null>(null)
   const operationPromiseRef = useRef<Promise<void> | null>(null)
   const cancellationRef = useRef<TranslationCancellationCoordination>({ current: null })
   const operationIdRef = useRef(0)
   const recoveryIdRef = useRef(0)
   const preflightIdRef = useRef(0)
+  const provenanceEpochRef = useRef(0)
+  const pageTopologyRef = useRef('')
 
   docsRef.current = options.docs
   getOcrWordsRef.current = options.getOcrWords
   replacePageSourcesRef.current = options.replacePageSources
   selectPageRef.current = options.onSelectPage
+  const pageTopology = canonicalizeJson(
+    options.docs.flatMap((doc) =>
+      doc.pages.map((page) => ({
+        pageId: page.id,
+        sourceId: page.source.id,
+        sourcePageIndex: page.pageIndex
+      }))
+    )
+  )
+  if (pageTopologyRef.current && pageTopologyRef.current !== pageTopology) {
+    provenanceEpochRef.current++
+  }
+  pageTopologyRef.current = pageTopology
 
   const config = useMemo(resolveAiConfig, [])
   const storeAvailable = typeof window !== 'undefined' && Boolean(window.api?.translationJobs)
@@ -967,6 +990,8 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
       activePlanRef.current = built.plan
       activeSourceIdentitiesRef.current = [...built.sourceIdentities]
       acceptManifest(incoming)
+      provenanceEpochRef.current++
+      modifiedAfterCheckRef.current = new Set()
       if (mountedRef.current) {
         setRunning(true)
         setError(null)
@@ -1172,6 +1197,8 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
           runtimePageIdsRef.current = {}
           activePlanRef.current = null
           activeSourceIdentitiesRef.current = []
+          provenanceEpochRef.current++
+          modifiedAfterCheckRef.current = new Set()
           if (mountedRef.current) {
             setFocusedIssue(null)
             setAttempts({})
@@ -1229,6 +1256,7 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
         candidatePageIds.filter((pageId) => current.pages.some((page) => page.pageId === pageId))
       )
       if (candidateSet.size === 0) return
+      provenanceEpochRef.current++
       const affectedPageIds = [...candidateSet]
       const checkedPageIds = current.pages
         .filter(
@@ -1236,12 +1264,11 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
         )
         .map((page) => page.pageId)
 
-      if (mountedRef.current && checkedPageIds.length > 0) {
-        setModifiedAfterCheck((previous) => {
-          const next = new Set(previous)
-          for (const pageId of checkedPageIds) next.add(pageId)
-          return next
-        })
+      if (checkedPageIds.length > 0) {
+        const next = new Set(modifiedAfterCheckRef.current)
+        for (const pageId of checkedPageIds) next.add(pageId)
+        modifiedAfterCheckRef.current = next
+        if (mountedRef.current) setModifiedAfterCheck(new Set(next))
       }
       if (current.state === 'applied' || current.state === 'cancelled') return
 
@@ -1324,6 +1351,61 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
     )
   }, [manifest, modifiedAfterCheck])
 
+  const captureForExport = useCallback(
+    (orderedRuntimePageIds: readonly string[]): TranslationExportSnapshot | null => {
+      const current = manifestRef.current
+      if (!current) return null
+      return captureTranslationExportSnapshot({
+        manifest: current,
+        runtimePageIds: { ...runtimePageIdsRef.current },
+        modifiedAfterCheck: new Set(modifiedAfterCheckRef.current),
+        orderedRuntimePageIds: [...orderedRuntimePageIds],
+        provenanceEpoch: provenanceEpochRef.current
+      })
+    },
+    []
+  )
+
+  const validateExport = useCallback((snapshot: TranslationExportSnapshot): void => {
+    const current = manifestRef.current
+    if (!current || current.jobId !== snapshot.jobId || current.state !== 'applied') {
+      throw new Error('The applied translation job changed during export.')
+    }
+    const orderedRuntimePageIds = docsRef.current.flatMap((doc) => doc.pages.map((page) => page.id))
+    const latest = captureTranslationExportSnapshot({
+      manifest: current,
+      runtimePageIds: { ...runtimePageIdsRef.current },
+      modifiedAfterCheck: new Set(modifiedAfterCheckRef.current),
+      orderedRuntimePageIds,
+      provenanceEpoch: provenanceEpochRef.current
+    })
+    assertTranslationExportSnapshotCurrent(snapshot, latest)
+  }, [])
+
+  const finalizeExport = useCallback(
+    async (snapshot: TranslationExportSnapshot, exportHash: string): Promise<void> => {
+      validateExport(snapshot)
+      await recordSuccessfulTranslationExport(snapshot, exportHash, (next) =>
+        translationJobStore.writeManifest(next)
+      )
+      if (manifestRef.current?.jobId === snapshot.jobId) {
+        acceptManifest(null)
+        runtimePageIdsRef.current = {}
+        activePlanRef.current = null
+        activeSourceIdentitiesRef.current = []
+        provenanceEpochRef.current++
+        modifiedAfterCheckRef.current = new Set()
+        if (mountedRef.current) {
+          setModifiedAfterCheck(new Set())
+          setFocusedIssue(null)
+          setAttempts({})
+        }
+      }
+      await refreshRecoverableJobs()
+    },
+    [acceptManifest, refreshRecoverableJobs, validateExport]
+  )
+
   return {
     open,
     targetLanguage,
@@ -1341,6 +1423,9 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
     focusedIssue,
     provenanceByPageId,
     modifiedAfterCheck,
+    captureForExport,
+    validateExport,
+    finalizeExport,
     openPanel: () => setOpen(true),
     closePanel: () => setOpen(false),
     setTargetLanguage: setTargetLanguageState,
