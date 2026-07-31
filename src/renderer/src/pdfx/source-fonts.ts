@@ -5,7 +5,6 @@ import { readContent } from './redact/page-content'
 import { tokenizeContent } from './redact/tokens'
 
 const name = PDFName.of.bind(PDFName)
-const MAX_FORM_DEPTH = 8
 
 /** Subset tags ("ABCDEF+Frutiger") vary per subset of the same face; match without them. */
 export const normalizeFontName = (ps: string): string => ps.replace(/^[A-Z]{6}\+/, '').toLowerCase()
@@ -119,13 +118,17 @@ export function extractPageFontFiles(
       }
     }
 
-    const referencedForms = (
+    const pendingForms: Array<{
+      resources: PDFDict | undefined
+      content: Uint8Array | null
+    }> = []
+
+    const enqueueReferencedForms = (
       resources: PDFDict | undefined,
-      content: Uint8Array | null,
-      depth: number
+      content: Uint8Array | null
     ): void => {
       collectFonts(resources)
-      if (!resources || !content || depth >= MAX_FORM_DEPTH) return
+      if (!resources || !content) return
       const tokens = tokenizeContent(content)
       if (!tokens) return
       const referenced = new Set<string>()
@@ -141,6 +144,10 @@ export function extractPageFontFiles(
       }
       const xobjects = asDict(context, resources.get(name('XObject')))
       if (!xobjects) return
+      const nestedForms: Array<{
+        resources: PDFDict
+        content: Uint8Array
+      }> = []
       for (const xobjectName of referenced) {
         const target = resolve(context, xobjects.get(name(xobjectName)))
         if (
@@ -158,7 +165,10 @@ export function extractPageFontFiles(
           continue
         }
         const nestedResources = asDict(context, target.dict.get(name('Resources'))) ?? resources
-        referencedForms(nestedResources, nestedContent, depth + 1)
+        nestedForms.push({ resources: nestedResources, content: nestedContent })
+      }
+      for (let index = nestedForms.length - 1; index >= 0; index -= 1) {
+        pendingForms.push(nestedForms[index])
       }
     }
 
@@ -168,7 +178,11 @@ export function extractPageFontFiles(
     } catch {
       // Keep page-level fonts even when the content stream cannot be decoded.
     }
-    referencedForms(page.node.Resources(), pageContent, 0)
+    pendingForms.push({ resources: page.node.Resources(), content: pageContent })
+    while (pendingForms.length > 0) {
+      const current = pendingForms.pop()
+      if (current) enqueueReferencedForms(current.resources, current.content)
+    }
   } catch {
     // A malformed resource tree falls back to substitution, never to a failed replacement.
   }

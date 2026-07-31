@@ -21,6 +21,7 @@ import { buildOccupancy } from './translate-occupancy'
 import { buildSampler } from './translate-sample'
 import type { PageSampler } from './translate-sample'
 import { extractPageFontFiles, normalizeFontName } from './source-fonts'
+import { preserveCandidateNavigation } from './navigation'
 
 // Used only when the page cannot be sampled at all; a sampled background is always preferred.
 const COVER_FALLBACK = rgb(1, 1, 1)
@@ -183,12 +184,17 @@ const styleFontKey = (s: PageSegment): string =>
     s.condensed ? 'c' : ''
   ].join('|')
 
+const ADJACENT_MARKER =
+  /^(?:\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\[\s*\d+(?:\s*[,;]\s*\d+)*\s*\]|\(\s*\d+(?:\s*[,;]\s*\d+)*\s*\)|[*†‡]+)$/u
+
+const isAdjacentMarker = (text: string): boolean => ADJACENT_MARKER.test(text.trim())
+
 function adjacentMarkerAnchor(
   candidate: PageSegment,
   replacements: SegmentReplacement[],
   visualWidth: number
 ): PageSegment | undefined {
-  if (!/^(?:\d+|[*†‡]+)$/u.test(candidate.text.trim())) return undefined
+  if (!isAdjacentMarker(candidate.text)) return undefined
   return replacements
     .map((replacement) => replacement.segment)
     .filter((segment) => {
@@ -255,7 +261,7 @@ export function lineFillReplacements(
     if (
       replaced.has(candidate.index) ||
       included.has(candidate.index) ||
-      !/^(?:\d+|[*†‡]+)$/u.test(candidate.text.trim())
+      !isAdjacentMarker(candidate.text)
     ) {
       continue
     }
@@ -490,6 +496,13 @@ export async function rewritePageSegmentsDetailed(
       return sourceName.length === 0 || sourceName !== pickedName
     })
     .map(({ segment }) => segment.index)
+
+  await preserveCandidateNavigation({
+    sourceDoc,
+    sourceBytes: entry.source.bytes,
+    sourcePageIndex: entry.pageIndex,
+    candidateDoc: doc
+  })
 
   return {
     bytes: await doc.save(),

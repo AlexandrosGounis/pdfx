@@ -58,11 +58,11 @@ export function superscriptCitationFixture() {
   return { main, note }
 }
 
-async function buildSuperscriptCitation() {
+async function buildSuperscriptCitation(marker = '5') {
   const { doc, font } = await documentWithFont()
   const page = doc.addPage([420, 180])
   page.drawText('classées en 2 catégories', { x: 42, y: 90, size: 15, font })
-  page.drawText('5', { x: 225, y: 101, size: 8, font })
+  page.drawText(marker, { x: 225, y: 101, size: 8, font })
   return doc.save()
 }
 
@@ -166,6 +166,68 @@ async function buildCrossPageLink() {
   return doc.save()
 }
 
+async function buildNamedDestinationLink({ registry, target }) {
+  const { doc, font } = await documentWithFont()
+  const destinationPage = doc.addPage([420, 180])
+  destinationPage.drawText('Named destination page', { x: 42, y: 100, size: 18, font })
+  const linkPage = doc.addPage([420, 180])
+  linkPage.drawText('Go to named destination', { x: 42, y: 100, size: 18, font })
+  const context = doc.context
+  const destinationName = registry === 'legacy' ? 'LegacyDestination' : 'TreeDestination'
+  const annotation = context.obj({
+    Type: 'Annot',
+    Subtype: 'Link',
+    Rect: [40, 96, 260, 122],
+    Border: [0, 0, 0],
+    Dest:
+      registry === 'legacy'
+        ? PDFName.of(destinationName)
+        : PDFString.of(destinationName)
+  })
+  linkPage.node.set(PDFName.of('Annots'), context.obj([context.register(annotation)]))
+  const destination = context.obj([
+    target === 'self' ? linkPage.ref : destinationPage.ref,
+    PDFName.of('XYZ'),
+    0,
+    180,
+    null
+  ])
+  if (registry === 'legacy') {
+    doc.catalog.set(
+      PDFName.of('Dests'),
+      context.obj({
+        [destinationName]: destination
+      })
+    )
+  } else {
+    doc.catalog.set(
+      PDFName.of('Names'),
+      context.obj({
+        Dests: context.obj({
+          Names: context.obj([PDFString.of(destinationName), destination])
+        })
+      })
+    )
+  }
+  return doc.save()
+}
+
+async function buildTextAnnotation() {
+  const { doc, font } = await documentWithFont()
+  const page = doc.addPage([420, 180])
+  page.drawText('Annotated source', { x: 42, y: 100, size: 18, font })
+  const context = doc.context
+  const annotation = context.obj({
+    Type: 'Annot',
+    Subtype: 'Text',
+    Rect: [40, 96, 210, 122],
+    Contents: PDFString.of('Source note'),
+    P: page.ref
+  })
+  page.node.set(PDFName.of('Annots'), context.obj([context.register(annotation)]))
+  return doc.save()
+}
+
 export async function buildFormArtworkFixture({
   directTextBefore = false,
   trailingPageSizedDecoration = false
@@ -242,9 +304,22 @@ export async function buildTranslationFixture(name) {
     'multi-run-reflow': buildMultiRun,
     'accent-fallback': buildAccentFallback,
     'superscript-citation': buildSuperscriptCitation,
+    'superscript-unicode': () => buildSuperscriptCitation('⁵'),
+    'superscript-bracketed': () => buildSuperscriptCitation('[5]'),
+    'superscript-parenthesized': () => buildSuperscriptCitation('(5)'),
+    'superscript-dagger': () => buildSuperscriptCitation('†'),
     'nested-form-font-only': buildNestedFormFontOnly,
     'link-annotation': buildLinkAnnotation,
     'cross-page-link': buildCrossPageLink,
+    'named-self-link-legacy': () =>
+      buildNamedDestinationLink({ registry: 'legacy', target: 'self' }),
+    'named-self-link-nametree': () =>
+      buildNamedDestinationLink({ registry: 'nametree', target: 'self' }),
+    'named-cross-page-link-legacy': () =>
+      buildNamedDestinationLink({ registry: 'legacy', target: 'other' }),
+    'named-cross-page-link-nametree': () =>
+      buildNamedDestinationLink({ registry: 'nametree', target: 'other' }),
+    'text-annotation': buildTextAnnotation,
     'form-artwork': buildFormArtwork,
     'source-colour': buildSourceColour,
     'second-pass-editability': buildSecondPass

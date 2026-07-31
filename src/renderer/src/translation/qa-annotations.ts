@@ -7,33 +7,45 @@ import {
   PDFName,
   PDFNull,
   PDFNumber,
+  PDFRawStream,
   PDFRef,
-  PDFString
+  PDFString,
+  decodePDFRawStream
 } from 'pdf-lib'
 import type { PDFContext, PDFObject } from 'pdf-lib'
-import { asArray, asDict, asName, asNumber, resolve } from '../pdfx/redact/lookup'
+import {
+  readPageProvenance,
+  semanticDestination,
+  type DestinationTailValue
+} from '../pdfx/navigation'
+import { asArray, asDict, asName, resolve } from '../pdfx/redact/lookup'
 
 const name = PDFName.of.bind(PDFName)
-const MAX_DESTINATION_DEPTH = 8
+const MAX_SEMANTIC_DEPTH = 64
+const MAX_SEMANTIC_NODES = 10_000
 
-type NormalizedDestination =
+type NormalizedValue =
   | null
   | boolean
   | number
   | { name: string }
   | { string: string }
   | { page: 'self' | 'missing' | number }
-  | { unsupported: string }
-  | NormalizedDestination[]
+  | { bytes: string }
+  | { reference: number }
+  | NormalizedValue[]
+  | { [key: string]: NormalizedValue }
 
-interface NormalizedAnnotation {
-  subtype: string | null
-  rect: number[] | null
-  action: string | null
-  namedAction: string | null
-  uri: string | null
-  destination: NormalizedDestination
-  actionDestination: NormalizedDestination
+interface NormalizationState {
+  doc: PDFDocument
+  context: PDFContext
+  pageByRef: Map<string, number>
+  currentPageIndex: number
+  currentPageOrigin: number
+  currentPage: PDFDict
+  currentAnnotationRef: string | null
+  seen: Map<PDFObject, number>
+  nodes: number
 }
 
 export interface AnnotationComparisonInput {
@@ -48,206 +60,255 @@ const rounded = (value: number): number => {
   return Object.is(result, -0) ? 0 : result
 }
 
-function textValue(context: PDFContext, value: PDFObject | undefined): string | null {
-  const resolved = resolve(context, value)
-  if (resolved instanceof PDFString || resolved instanceof PDFHexString) {
-    return resolved.decodeText()
+const bytesHex = (bytes: Uint8Array): string =>
+  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+
+const isPrivateKey = (key: string): boolean => key.startsWith('PDFx')
+
+function sameCopiedPage(state: NormalizationState, page: PDFDict): boolean {
+  const annotations = asArray(state.context, page.get(name('Annots')))
+  if (
+    state.currentAnnotationRef !== null &&
+    annotations &&
+    Array.from({ length: annotations.size() }, (_, index) => annotations.get(index)).some(
+      (annotation) =>
+        annotation instanceof PDFRef && annotation.toString() === state.currentAnnotationRef
+    )
+  ) {
+    return true
   }
-  if (resolved instanceof PDFName) return resolved.decodeText()
+  return (
+    state.currentAnnotationRef === null &&
+    ['Annots', 'MediaBox', 'CropBox', 'Rotate'].every((key) => {
+      const current = state.currentPage.get(name(key))
+      const copied = page.get(name(key))
+      return current === undefined && copied === undefined
+        ? true
+        : current !== undefined &&
+            copied !== undefined &&
+            current.toString() === copied.toString()
+    })
+  )
+}
+
+function normalizedPageReference(
+  state: NormalizationState,
+  value: PDFObject | undefined
+): NormalizedValue | null {
+  if (!(value instanceof PDFRef)) return null
+  const pageIndex = state.pageByRef.get(value.toString())
+  if (pageIndex !== undefined) {
+    return { page: pageIndex === state.currentPageIndex ? 'self' : pageIndex }
+  }
+  const resolved = resolve(state.context, value)
+  if (resolved instanceof PDFDict && asName(state.context, resolved.get(name('Type'))) === 'Page') {
+    return { page: sameCopiedPage(state, resolved) ? 'self' : 'missing' }
+  }
   return null
 }
 
-function normalizeRect(context: PDFContext, value: PDFObject | undefined): number[] | null {
-  const array = asArray(context, value)
-  if (!array || array.size() !== 4) return null
-  const values: number[] = []
-  for (let index = 0; index < 4; index++) {
-    const coordinate = asNumber(context, array.get(index))
-    if (coordinate === undefined || !Number.isFinite(coordinate)) return null
-    values.push(coordinate)
-  }
+function tailValue(value: DestinationTailValue): NormalizedValue {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') return value
+  if (Array.isArray(value)) return value.map(tailValue)
+  if ('name' in value) return { name: value.name }
+  return { string: value.string }
+}
+
+function normalizedDestination(
+  state: NormalizationState,
+  container: PDFDict,
+  key: PDFName
+): NormalizedValue {
+  const destination = semanticDestination(
+    state.doc,
+    container,
+    key,
+    state.currentPageIndex
+  )
+  if (!destination) return null
   return [
-    rounded(Math.min(values[0], values[2])),
-    rounded(Math.min(values[1], values[3])),
-    rounded(Math.max(values[0], values[2])),
-    rounded(Math.max(values[1], values[3]))
+    {
+      page:
+        destination.pageIndex === state.currentPageOrigin ? 'self' : destination.pageIndex
+    },
+    ...destination.tail.map(tailValue)
   ]
 }
 
-function normalizeDestination(
-  context: PDFContext,
-  value: PDFObject | undefined,
-  pageByRef: Map<string, number>,
-  currentPageIndex: number,
-  currentPage: PDFDict,
-  currentAnnotationRef: string | null,
-  seenRefs: Set<string>,
-  depth = 0
-): NormalizedDestination {
-  if (value === undefined || value === PDFNull) return null
-  if (depth >= MAX_DESTINATION_DEPTH) return { unsupported: 'depth' }
-  if (value instanceof PDFRef) {
-    const tag = value.toString()
-    const pageIndex = pageByRef.get(tag)
-    if (pageIndex !== undefined) {
-      return { page: pageIndex === currentPageIndex ? 'self' : pageIndex }
-    }
-    if (seenRefs.has(tag)) return { unsupported: 'cycle' }
-    seenRefs.add(tag)
-    try {
-      const resolved = context.lookup(value)
-      if (resolved instanceof PDFDict && asName(context, resolved.get(name('Type'))) === 'Page') {
-        const copiedAnnotations = asArray(context, resolved.get(name('Annots')))
-        const containsCurrentAnnotation =
-          currentAnnotationRef !== null &&
-          copiedAnnotations !== undefined &&
-          Array.from({ length: copiedAnnotations.size() }, (_, index) =>
-            copiedAnnotations.get(index)
-          ).some(
-            (annotation) =>
-              annotation instanceof PDFRef && annotation.toString() === currentAnnotationRef
-          )
-        const sameCopiedPage =
-          containsCurrentAnnotation ||
-          (currentAnnotationRef === null &&
-            ['Annots', 'MediaBox', 'CropBox', 'Rotate'].every((key) => {
-              const current = currentPage.get(name(key))
-              const copied = resolved.get(name(key))
-              return current === undefined && copied === undefined
-                ? true
-                : current !== undefined &&
-                    copied !== undefined &&
-                    current.toString() === copied.toString()
-            }))
-        return { page: sameCopiedPage ? 'self' : 'missing' }
-      }
-      return normalizeDestination(
-        context,
-        resolved,
-        pageByRef,
-        currentPageIndex,
-        currentPage,
-        currentAnnotationRef,
-        seenRefs,
-        depth + 1
-      )
-    } catch {
-      return { page: 'missing' }
-    }
-  }
-  if (value instanceof PDFArray) {
-    const normalized: NormalizedDestination[] = []
-    for (let index = 0; index < value.size(); index++) {
-      normalized.push(
-        normalizeDestination(
-          context,
-          value.get(index),
-          pageByRef,
-          currentPageIndex,
-          currentPage,
-          currentAnnotationRef,
-          new Set(seenRefs),
-          depth + 1
-        )
-      )
-    }
-    return normalized
-  }
-  if (value instanceof PDFName) return { name: value.decodeText() }
-  if (value instanceof PDFString || value instanceof PDFHexString) {
-    return { string: value.decodeText() }
-  }
-  if (value instanceof PDFNumber) return rounded(value.asNumber())
-  if (value instanceof PDFBool) return value.asBoolean()
-  if (value instanceof PDFDict) {
-    const destination = value.get(name('D'))
-    return destination
-      ? normalizeDestination(
-          context,
-          destination,
-          pageByRef,
-          currentPageIndex,
-          currentPage,
-          currentAnnotationRef,
-          seenRefs,
-          depth + 1
-        )
-      : { unsupported: 'dictionary' }
-  }
-  return { unsupported: value.constructor.name }
+function enterObject(
+  state: NormalizationState,
+  value: PDFObject,
+  depth: number
+): { reference: NormalizedValue | null; id: number } {
+  if (depth > MAX_SEMANTIC_DEPTH) throw new Error('Annotation semantic depth exceeded')
+  state.nodes += 1
+  if (state.nodes > MAX_SEMANTIC_NODES) throw new Error('Annotation semantic size exceeded')
+  const existing = state.seen.get(value)
+  if (existing !== undefined) return { reference: { reference: existing }, id: existing }
+  const id = state.seen.size
+  state.seen.set(value, id)
+  return { reference: null, id }
 }
 
-function normalizedAnnotation(
-  context: PDFContext,
-  annotation: PDFDict,
-  pageByRef: Map<string, number>,
-  currentPageIndex: number,
-  currentPage: PDFDict,
-  currentAnnotationRef: string | null
-): NormalizedAnnotation {
-  const action = asDict(context, annotation.get(name('A')))
-  return {
-    subtype: asName(context, annotation.get(name('Subtype'))) ?? null,
-    rect: normalizeRect(context, annotation.get(name('Rect'))),
-    action: action ? (asName(context, action.get(name('S'))) ?? null) : null,
-    namedAction: action ? textValue(context, action.get(name('N'))) : null,
-    uri: action ? textValue(context, action.get(name('URI'))) : null,
-    destination: normalizeDestination(
-      context,
-      annotation.get(name('Dest')),
-      pageByRef,
-      currentPageIndex,
-      currentPage,
-      currentAnnotationRef,
-      new Set()
-    ),
-    actionDestination: normalizeDestination(
-      context,
-      action?.get(name('D')),
-      pageByRef,
-      currentPageIndex,
-      currentPage,
-      currentAnnotationRef,
-      new Set()
+function normalizeDictionary(
+  state: NormalizationState,
+  dict: PDFDict,
+  depth: number,
+  special: (key: string, value: PDFObject | undefined) => NormalizedValue | undefined
+): NormalizedValue {
+  const entered = enterObject(state, dict, depth)
+  if (entered.reference) return entered.reference
+  const result: Record<string, NormalizedValue> = {}
+  const entries = [...dict.entries()]
+    .map(([key, value]) => [key.decodeText(), value] as const)
+    .filter(([key]) => !isPrivateKey(key))
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+  for (const [key, value] of entries) {
+    const normalized = special(key, value)
+    result[key] =
+      normalized === undefined ? normalizeObject(state, value, depth + 1) : normalized
+  }
+  return result
+}
+
+function normalizeAction(
+  state: NormalizationState,
+  value: PDFObject | undefined,
+  depth: number
+): NormalizedValue {
+  const resolved = resolve(state.context, value)
+  if (resolved instanceof PDFArray) {
+    const entered = enterObject(state, resolved, depth)
+    if (entered.reference) return entered.reference
+    return Array.from({ length: resolved.size() }, (_, index) =>
+      normalizeAction(state, resolved.get(index), depth + 1)
     )
   }
+  if (!(resolved instanceof PDFDict)) return normalizeObject(state, value, depth)
+  const actionType = asName(state.context, resolved.get(name('S')))
+  return normalizeDictionary(state, resolved, depth, (key, nested) => {
+    if (key === 'D' && actionType === 'GoTo') {
+      return normalizedDestination(state, resolved, name('D'))
+    }
+    if (key === 'Next') return normalizeAction(state, nested, depth + 1)
+    return undefined
+  })
+}
+
+function normalizeAdditionalActions(
+  state: NormalizationState,
+  value: PDFObject | undefined,
+  depth: number
+): NormalizedValue {
+  const actions = asDict(state.context, value)
+  if (!actions) return normalizeObject(state, value, depth)
+  return normalizeDictionary(state, actions, depth, (_key, action) =>
+    normalizeAction(state, action, depth + 1)
+  )
+}
+
+function normalizeStream(
+  state: NormalizationState,
+  stream: PDFRawStream,
+  depth: number
+): NormalizedValue {
+  const entered = enterObject(state, stream, depth)
+  if (entered.reference) return entered.reference
+  let decoded: Uint8Array
+  try {
+    decoded = decodePDFRawStream(stream).decode()
+  } catch {
+    throw new Error('Unreadable annotation stream')
+  }
+  const dictionary = normalizeDictionary(state, stream.dict, depth + 1, (key) =>
+    ['Length', 'Filter', 'DecodeParms'].includes(key) ? null : undefined
+  )
+  return {
+    dictionary,
+    content: { bytes: bytesHex(decoded) }
+  }
+}
+
+function normalizeObject(
+  state: NormalizationState,
+  value: PDFObject | undefined,
+  depth: number
+): NormalizedValue {
+  if (value === undefined || value === PDFNull) return null
+  const page = normalizedPageReference(state, value)
+  if (page) return page
+  const resolved = resolve(state.context, value)
+  if (resolved === undefined || resolved === PDFNull) return null
+  if (resolved instanceof PDFBool) return resolved.asBoolean()
+  if (resolved instanceof PDFNumber) return rounded(resolved.asNumber())
+  if (resolved instanceof PDFName) return { name: resolved.decodeText() }
+  if (resolved instanceof PDFString || resolved instanceof PDFHexString) {
+    return { string: resolved.decodeText() }
+  }
+  if (resolved instanceof PDFRawStream) return normalizeStream(state, resolved, depth)
+  if (resolved instanceof PDFArray) {
+    const entered = enterObject(state, resolved, depth)
+    if (entered.reference) return entered.reference
+    return Array.from({ length: resolved.size() }, (_, index) =>
+      normalizeObject(state, resolved.get(index), depth + 1)
+    )
+  }
+  if (resolved instanceof PDFDict) {
+    if (asName(state.context, resolved.get(name('Type'))) === 'Page') {
+      return { page: sameCopiedPage(state, resolved) ? 'self' : 'missing' }
+    }
+    return normalizeDictionary(state, resolved, depth, () => undefined)
+  }
+  throw new Error(`Unsupported annotation object ${resolved.constructor.name}`)
+}
+
+function normalizeAnnotation(
+  state: NormalizationState,
+  annotation: PDFDict
+): NormalizedValue {
+  return normalizeDictionary(state, annotation, 0, (key, value) => {
+    if (key === 'Dest') return normalizedDestination(state, annotation, name('Dest'))
+    if (key === 'A') return normalizeAction(state, value, 1)
+    if (key === 'AA') return normalizeAdditionalActions(state, value, 1)
+    return undefined
+  })
 }
 
 async function readPageAnnotations(
   bytes: Uint8Array,
   pageIndex: number
-): Promise<NormalizedAnnotation[]> {
+): Promise<NormalizedValue[]> {
   const doc = await PDFDocument.load(bytes, { ignoreEncryption: true })
   const pages = doc.getPages()
   const page = pages[pageIndex]
   if (!page) throw new Error(`Missing page ${pageIndex}`)
-  const pageByRef = new Map(pages.map((candidate, index) => [candidate.ref.toString(), index]))
+  const currentPageOrigin = readPageProvenance(doc.context, page)?.pageIndex ?? pageIndex
   const annotations = page.node.Annots()
   if (!annotations) return []
-  const normalized: NormalizedAnnotation[] = []
+  const normalized: NormalizedValue[] = []
   for (let index = 0; index < annotations.size(); index++) {
     const annotationObject = annotations.get(index)
     const annotation = asDict(doc.context, annotationObject)
-    const annotationRef = annotationObject instanceof PDFRef ? annotationObject.toString() : null
+    if (!annotation) throw new Error('Unreadable annotation dictionary')
     normalized.push(
-      annotation
-        ? normalizedAnnotation(
-            doc.context,
-            annotation,
-            pageByRef,
-            pageIndex,
-            page.node,
-            annotationRef
-          )
-        : {
-            subtype: null,
-            rect: null,
-            action: null,
-            namedAction: null,
-            uri: null,
-            destination: { unsupported: 'annotation' },
-            actionDestination: null
-          }
+      normalizeAnnotation(
+        {
+          doc,
+          context: doc.context,
+          pageByRef: new Map(pages.map((candidate, pageIndex) => [
+            candidate.ref.toString(),
+            pageIndex
+          ])),
+          currentPageIndex: pageIndex,
+          currentPageOrigin,
+          currentPage: page.node,
+          currentAnnotationRef:
+            annotationObject instanceof PDFRef ? annotationObject.toString() : null,
+          seen: new Map(),
+          nodes: 0
+        },
+        annotation
+      )
     )
   }
   return normalized.sort((left, right) => {
@@ -259,16 +320,21 @@ async function readPageAnnotations(
 
 /**
  * Returns a blocking-reader message when candidate annotations no longer match the source.
- * Object numbers are deliberately absent from the fingerprints; current-page destinations are
- * normalized to `self`, so source page N and its one-page candidate compare equal.
+ * Indirect object numbers and copied page refs are normalized structurally. Unknown, cyclic,
+ * oversized, or unreadable semantic payloads fail closed instead of collapsing to equality.
  */
 export async function annotationIntegrityMessage(
   input: AnnotationComparisonInput
 ): Promise<string | null> {
-  const [source, candidate] = await Promise.all([
-    readPageAnnotations(input.sourceBytes, input.sourcePageIndex),
-    readPageAnnotations(input.candidateBytes, input.candidatePageIndex)
-  ])
-  if (JSON.stringify(source) === JSON.stringify(candidate)) return null
-  return `Annotation structure changed (source count ${source.length}, candidate count ${candidate.length})`
+  try {
+    const [source, candidate] = await Promise.all([
+      readPageAnnotations(input.sourceBytes, input.sourcePageIndex),
+      readPageAnnotations(input.candidateBytes, input.candidatePageIndex)
+    ])
+    if (JSON.stringify(source) === JSON.stringify(candidate)) return null
+    return `Annotation structure changed (source count ${source.length}, candidate count ${candidate.length})`
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return `Annotation structure is unreadable: ${message}`
+  }
 }

@@ -7,17 +7,25 @@ import { drawElements, hasTextElements } from './elements'
 import { embedElementFonts } from './elements/fonts'
 import type { ElementFonts } from './elements/fonts'
 import { registerAcroForm } from './form-fields'
+import {
+  readPageProvenance,
+  remapExportNavigation,
+  setPageProvenance
+} from './navigation'
 import type { ExportDocument, ExportPage, PdfxManifest, RasterExportPage } from './format'
+import { sha256 } from '../translation/hash'
 
 interface BuildContext {
   output: PDFDocument
   sources: Map<string, PDFDocument>
+  sourceHashes: Map<string, Promise<string>>
   fonts: ElementFonts | null
 }
 
 const createContext = (output: PDFDocument): BuildContext => ({
   output,
   sources: new Map(),
+  sourceHashes: new Map(),
   fonts: null
 })
 
@@ -51,6 +59,17 @@ async function addExportPage(ctx: BuildContext, page: ExportPage): Promise<void>
   }
   const [copied] = await ctx.output.copyPages(source, [page.pageIndex])
   ctx.output.addPage(copied)
+  if (!readPageProvenance(ctx.output.context, copied)) {
+    let sourceHash = ctx.sourceHashes.get(page.sourceKey)
+    if (!sourceHash) {
+      sourceHash = sha256(page.bytes)
+      ctx.sourceHashes.set(page.sourceKey, sourceHash)
+    }
+    setPageProvenance(ctx.output.context, copied, {
+      sourceHash: await sourceHash,
+      pageIndex: page.pageIndex
+    })
+  }
   drawElements(copied, page.elements, fonts)
   drawMarks(copied, page.marks)
 }
@@ -61,6 +80,7 @@ export async function buildPdf(pages: ExportPage[]): Promise<Uint8Array> {
   for (const page of pages) {
     await addExportPage(ctx, page)
   }
+  remapExportNavigation(output)
   await registerAcroForm(output)
   output.setProducer(`PDFX ${PDFX_VERSION}`)
   return output.save()
@@ -79,6 +99,7 @@ export async function buildPdfx(documents: ExportDocument[], title: string): Pro
     manifest.documents.push({ name: doc.name, pages: doc.pages.length })
   }
 
+  remapExportNavigation(output)
   await registerAcroForm(output)
 
   await output.attach(new TextEncoder().encode(JSON.stringify(manifest, null, 2)), MANIFEST_NAME, {
