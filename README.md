@@ -75,7 +75,9 @@ provenance. It does not prove authorship or authenticity.
 
 The PDF is written first, then the report, then the lightweight job manifest is finalized and
 removed. If the PDF succeeds but report writing or finalization fails, PDFx reports partial
-success and retains the manifest for retry or 24-hour expiry. An ordinary web export is
+success and retains the manifest for retry or 24-hour expiry. That provenance retry remains
+available only while the translated document stays open. After an app restart, the applied
+record is not listed as recoverable and only remains until expiry. An ordinary web export is
 unchanged because durable translation-job provenance is unavailable in the web build.
 
 ## License

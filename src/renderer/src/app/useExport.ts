@@ -5,7 +5,7 @@ import { prepareExportPage } from '../pdfx/export-pages'
 import { fillDocSources } from '../forms/fill'
 import type { DocEntry } from '../types'
 import type { MarkMap } from '../edit/types'
-import type { FormValuesBySource } from '../forms/types'
+import { hasAnyValue, type FormValuesBySource } from '../forms/types'
 import type { ElementMap } from '../elements/types'
 import { buildTranslationExportReport, type TranslationExportSnapshot } from '../translation/job'
 import { canonicalizeJson, sha256 } from '../translation/hash'
@@ -16,7 +16,10 @@ const ZIP_FILTER = { name: 'ZIP', extensions: ['zip'] }
 const ILLEGAL_FILENAME_CHARS = /[\\/:*?"<>|]/g
 
 export interface TranslationExportBinding {
-  captureForExport(orderedRuntimePageIds: readonly string[]): TranslationExportSnapshot | null
+  captureForExport(
+    orderedRuntimePageIds: readonly string[],
+    modifiedRuntimePageIds: readonly string[]
+  ): TranslationExportSnapshot | null
   validateExport(snapshot: TranslationExportSnapshot): void
   finalizeExport(snapshot: TranslationExportSnapshot, exportHash: string): Promise<void>
 }
@@ -53,6 +56,27 @@ export class TranslationExportProvenanceError extends Error {
 
 function translationReportPath(path: string, exportHash: string): string {
   return `${path}.translation-${exportHash}.json`
+}
+
+export function runtimePageIdsModifiedByExport(
+  docs: readonly DocEntry[],
+  marks: MarkMap,
+  formValues: FormValuesBySource,
+  elements: ElementMap
+): string[] {
+  const modified = new Set<string>()
+  for (const doc of docs) {
+    for (const page of doc.pages) {
+      if (
+        (marks[page.id]?.length ?? 0) > 0 ||
+        (elements[page.id]?.length ?? 0) > 0 ||
+        hasAnyValue(formValues[page.source.id])
+      ) {
+        modified.add(page.id)
+      }
+    }
+  }
+  return [...modified]
 }
 
 export async function saveTranslatedExport({
@@ -118,9 +142,11 @@ export function useExport(
       if (!path) return
       setBusy(true)
       try {
+        const orderedRuntimePageIds = docs.flatMap((doc) => doc.pages.map((page) => page.id))
         const translationSnapshot =
           translationExport?.captureForExport(
-            docs.flatMap((doc) => doc.pages.map((page) => page.id))
+            orderedRuntimePageIds,
+            runtimePageIdsModifiedByExport(docs, marks, formValues, elements)
           ) ?? null
         const filename = path.split(/[\\/]/).pop() ?? `untitled.${kind}`
         const filled = await fillDocSources(docs, formValues)
@@ -157,7 +183,7 @@ export function useExport(
         setBusy(false)
       }
     },
-    [docs, preparePages, formValues, flash, setBusy, translationExport]
+    [docs, marks, preparePages, formValues, elements, flash, setBusy, translationExport]
   )
 
   const exportZip = useCallback(async () => {

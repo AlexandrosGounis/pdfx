@@ -15,6 +15,7 @@ let buildEditOps
 let buildPdfx
 let buildTranslationExportReport
 let captureTranslationExportSnapshot
+let captureTranslationExportSnapshotForRuntimeMutations
 let assertTranslationExportSnapshotCurrent
 let createPageMutationChannel
 let extractPageSegments
@@ -22,6 +23,7 @@ let loadSource
 let makeManifest
 let mappedDurablePageIds
 let saveTranslatedExport
+let runtimePageIdsModifiedByExport
 let toExportPage
 let TranslationExportProvenanceError
 
@@ -64,12 +66,10 @@ before(async () => {
     captureTranslationExportSnapshot,
     createPageMutationChannel
   } = await server.ssrLoadModule('/src/renderer/src/translation/job.ts'))
-  ;({ saveTranslatedExport, TranslationExportProvenanceError } = await server.ssrLoadModule(
-    '/src/renderer/src/app/useExport.ts'
-  ))
-  ;({ mappedDurablePageIds } = await server.ssrLoadModule(
-    '/src/renderer/src/app/useTranslationJob.ts'
-  ))
+  ;({ runtimePageIdsModifiedByExport, saveTranslatedExport, TranslationExportProvenanceError } =
+    await server.ssrLoadModule('/src/renderer/src/app/useExport.ts'))
+  ;({ captureTranslationExportSnapshotForRuntimeMutations, mappedDurablePageIds } =
+    await server.ssrLoadModule('/src/renderer/src/app/useTranslationJob.ts'))
   ;({ buildEditOps } = await server.ssrLoadModule('/src/renderer/src/app/ai-bridge/edit-ops.ts'))
   ;({ extractPageSegments } = await server.ssrLoadModule('/src/renderer/src/ai/page-segments.ts'))
   ;({ buildPdfx } = await server.ssrLoadModule('/src/renderer/src/pdfx/build.ts'))
@@ -295,6 +295,84 @@ test('added, removed, duplicated, unmapped, or reordered export pages cannot ret
       `${name} pages must invalidate aggregate layout provenance`
     )
   }
+})
+
+test('pre-existing marks, elements, and active forms invalidate export provenance', () => {
+  const pageIds = ['durable-mark', 'durable-element', 'durable-form', 'durable-existing']
+  const runtimePageIds = Object.fromEntries(
+    pageIds.map((pageId) => [pageId, pageId.replace('durable', 'runtime')])
+  )
+  const docs = [
+    {
+      id: 'doc',
+      name: 'Modified export',
+      pages: pageIds.map((pageId) => ({
+        id: runtimePageIds[pageId],
+        source: { id: pageId.replace('durable', 'source') }
+      }))
+    }
+  ]
+  const modifiedRuntimePageIds = runtimePageIdsModifiedByExport(
+    docs,
+    {
+      'runtime-mark': [{ id: 'mark' }],
+      'runtime-existing': []
+    },
+    {
+      'source-form': { name: 'Valeur active' },
+      'source-existing': { name: '', selected: false }
+    },
+    {
+      'runtime-element': [{ id: 'element' }],
+      'runtime-existing': []
+    }
+  )
+  assert.deepEqual(modifiedRuntimePageIds, ['runtime-mark', 'runtime-element', 'runtime-form'])
+
+  const base = makeManifest({
+    jobId: '77777777-2222-4333-8444-555555555555',
+    sourceHash: 'a'.repeat(64),
+    targetLanguage: 'fr',
+    pageIds,
+    provider: 'mock',
+    model: 'mock',
+    now: new Date('2026-07-30T09:00:00Z')
+  })
+  const manifest = {
+    ...base,
+    state: 'applied',
+    guarantees: {
+      pdfStructure: 'passed',
+      layout: 'passed',
+      linguistic: 'not-reviewed'
+    },
+    pages: base.pages.map((page, index) => ({
+      ...page,
+      sourceHash: `${index + 1}`.repeat(64),
+      sourcePageIndex: index,
+      requestHash: 'b'.repeat(64),
+      responseHash: 'c'.repeat(64),
+      candidateHash: 'd'.repeat(64),
+      state: 'accepted',
+      issues: []
+    }))
+  }
+  const captured = captureTranslationExportSnapshotForRuntimeMutations({
+    manifest,
+    runtimePageIds,
+    modifiedAfterCheck: new Set(['durable-existing']),
+    modifiedRuntimePageIds,
+    orderedRuntimePageIds: Object.values(runtimePageIds)
+  })
+  const report = buildTranslationExportReport(captured.snapshot, 'f'.repeat(64))
+
+  assert.deepEqual([...captured.modifiedAfterCheck].sort(), [...pageIds].sort())
+  assert.equal(report.guarantees.pdfStructure, 'not-checked')
+  assert.equal(report.guarantees.layout, 'not-checked')
+  assert.deepEqual(
+    report.pages.map(({ issues }) => issues),
+    pageIds.map(() => ['modified-after-check'])
+  )
 })
 
 test('the exact PDF bytes are written, rehashed from disk, reported, then finalized', async () => {

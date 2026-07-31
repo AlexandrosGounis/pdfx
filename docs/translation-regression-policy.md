@@ -38,6 +38,11 @@ the headless translation regression corpus before they become blocking.
 - Bind structural QA to an immutable export snapshot. Any later page edit, addition, removal,
   duplication, mapping loss, or reordering must remove an aggregate `pdfStructure: passed`
   claim.
+- Invalidate a ready manifest synchronously when a post-check page, mark, form, or element
+  mutation arrives. Disable Apply before durable settlement, and never let Apply clear the
+  `modified-after-check` marker; only a new preparation may rebuild that provenance.
+- Treat marks, elements, and active form values already present when export starts as
+  `modified-after-check`, even when they produced no post-check mutation event.
 - Hash the exact `Uint8Array` written as the exported PDF. Write its content-addressed,
   privacy-minimal provenance sidecar only after the PDF succeeds, and finalize staging only
   after the sidecar succeeds.

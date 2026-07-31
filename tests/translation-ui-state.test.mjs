@@ -17,11 +17,13 @@ let makeManifest
 let matchRecoverableTranslationJob
 let mappedDurablePageIds
 let missingMappedDurablePageIds
+let optimisticallyInvalidateTranslationMutation
 let runTranslationOperation
 let settlePreparationMutation
 let translatePageAgainstFrozenSource
 let translationGuaranteeLabels
 let translationJobControls
+let translationOperationStartState
 let translationPageProvenance
 let translationPageRows
 let validatedResponseCacheEntry
@@ -59,11 +61,13 @@ before(async () => {
     matchRecoverableTranslationJob,
     mappedDurablePageIds,
     missingMappedDurablePageIds,
+    optimisticallyInvalidateTranslationMutation,
     runTranslationOperation,
     settlePreparationMutation,
     translatePageAgainstFrozenSource,
     translationGuaranteeLabels,
     translationJobControls,
+    translationOperationStartState,
     translationPageProvenance,
     translationPageRows,
     validatedResponseCacheEntry,
@@ -303,6 +307,49 @@ test('apply remains an explicit control after preparation and is never a prepara
   })
   assert.equal(ready.state, 'ready')
   assert.equal(ready.pages[0].state, 'candidate-ready')
+})
+
+test('a checked mutation invalidates Apply synchronously and Apply cannot erase that invalidation', () => {
+  const ready = manifest()
+  ready.state = 'ready'
+  ready.guarantees.pdfStructure = 'passed'
+  ready.guarantees.layout = 'passed'
+  ready.pages[0] = {
+    ...ready.pages[0],
+    state: 'candidate-ready',
+    requestHash: 'b'.repeat(64),
+    responseHash: 'c'.repeat(64),
+    candidateHash: 'd'.repeat(64)
+  }
+
+  const invalidated = optimisticallyInvalidateTranslationMutation(ready, ['page-1'], new Set())
+
+  assert.equal(ready.state, 'ready')
+  assert.equal(invalidated.manifest.state, 'failed')
+  assert.equal(invalidated.manifest.pages[0].candidateHash, undefined)
+  assert.equal(invalidated.manifest.pages[0].issues[0].code, 'modified-after-check')
+  assert.deepEqual([...invalidated.modifiedAfterCheck], ['page-1'])
+  assert.equal(translationJobControls(invalidated.manifest, false).canApply, false)
+
+  const applyStart = translationOperationStartState(
+    'apply',
+    invalidated.manifest,
+    invalidated.modifiedAfterCheck
+  )
+
+  assert.equal(applyStart.manifest, invalidated.manifest)
+  assert.deepEqual([...applyStart.modifiedAfterCheck], ['page-1'])
+  assert.equal(translationJobControls(applyStart.manifest, false).canApply, false)
+  assert.deepEqual(
+    [
+      ...translationOperationStartState(
+        'prepare',
+        invalidated.manifest,
+        invalidated.modifiedAfterCheck
+      ).modifiedAfterCheck
+    ],
+    []
+  )
 })
 
 test('an applied job no longer offers a misleading discard action', () => {

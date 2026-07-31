@@ -113,7 +113,10 @@ export interface TranslationJobView {
   focusedIssue: TranslationIssueFocus | null
   provenanceByPageId: Readonly<Record<string, TranslationPageProvenance>>
   modifiedAfterCheck: ReadonlySet<string>
-  captureForExport(orderedRuntimePageIds: readonly string[]): TranslationExportSnapshot | null
+  captureForExport(
+    orderedRuntimePageIds: readonly string[],
+    modifiedRuntimePageIds: readonly string[]
+  ): TranslationExportSnapshot | null
   validateExport(snapshot: TranslationExportSnapshot): void
   finalizeExport(snapshot: TranslationExportSnapshot, exportHash: string): Promise<void>
   openPanel(): void
@@ -466,6 +469,44 @@ export function mappedDurablePageIds(
     .map(([durablePageId]) => durablePageId)
 }
 
+export interface CaptureTranslationExportSnapshotForRuntimeMutationsInput {
+  manifest: TranslationJobManifest
+  runtimePageIds: Readonly<Record<string, string>>
+  modifiedAfterCheck: ReadonlySet<string>
+  modifiedRuntimePageIds: readonly string[]
+  orderedRuntimePageIds: readonly string[]
+  provenanceEpoch?: number
+}
+
+export interface TranslationExportRuntimeMutationCapture {
+  snapshot: TranslationExportSnapshot | null
+  modifiedAfterCheck: Set<string>
+}
+
+export function captureTranslationExportSnapshotForRuntimeMutations({
+  manifest,
+  runtimePageIds,
+  modifiedAfterCheck,
+  modifiedRuntimePageIds,
+  orderedRuntimePageIds,
+  provenanceEpoch
+}: CaptureTranslationExportSnapshotForRuntimeMutationsInput): TranslationExportRuntimeMutationCapture {
+  const mergedModifiedAfterCheck = new Set(modifiedAfterCheck)
+  for (const pageId of mappedDurablePageIds(runtimePageIds, modifiedRuntimePageIds)) {
+    mergedModifiedAfterCheck.add(pageId)
+  }
+  return {
+    snapshot: captureTranslationExportSnapshot({
+      manifest,
+      runtimePageIds,
+      modifiedAfterCheck: mergedModifiedAfterCheck,
+      orderedRuntimePageIds,
+      provenanceEpoch
+    }),
+    modifiedAfterCheck: mergedModifiedAfterCheck
+  }
+}
+
 export function missingMappedDurablePageIds(
   runtimePageIds: Readonly<Record<string, string>>,
   openRuntimePageIds: ReadonlySet<string>
@@ -598,6 +639,59 @@ export function abandonTranslationManifestForPreparationMutation(
           }
         : page
     )
+  }
+}
+
+export interface OptimisticTranslationMutationState {
+  manifest: TranslationJobManifest
+  affectedPageIds: string[]
+  checkedPageIds: string[]
+  modifiedAfterCheck: Set<string>
+}
+
+export function optimisticallyInvalidateTranslationMutation(
+  manifest: TranslationJobManifest,
+  candidatePageIds: readonly string[],
+  modifiedAfterCheck: ReadonlySet<string>
+): OptimisticTranslationMutationState {
+  const manifestPageIds = new Set(manifest.pages.map(({ pageId }) => pageId))
+  const affectedPageIds = [
+    ...new Set(candidatePageIds.filter((pageId) => manifestPageIds.has(pageId)))
+  ]
+  const affected = new Set(affectedPageIds)
+  const checkedPageIds = manifest.pages
+    .filter((page) => affected.has(page.pageId) && pageHasCheckedTranslationProvenance(page))
+    .map(({ pageId }) => pageId)
+  const nextModifiedAfterCheck = new Set(modifiedAfterCheck)
+  for (const pageId of checkedPageIds) nextModifiedAfterCheck.add(pageId)
+  return {
+    manifest:
+      affectedPageIds.length > 0
+        ? abandonTranslationManifestForPreparationMutation(
+            manifest,
+            affectedPageIds,
+            checkedPageIds
+          )
+        : manifest,
+    affectedPageIds,
+    checkedPageIds,
+    modifiedAfterCheck: nextModifiedAfterCheck
+  }
+}
+
+export interface TranslationOperationStartState {
+  manifest: TranslationJobManifest
+  modifiedAfterCheck: Set<string>
+}
+
+export function translationOperationStartState(
+  operation: 'prepare' | 'apply',
+  manifest: TranslationJobManifest,
+  modifiedAfterCheck: ReadonlySet<string>
+): TranslationOperationStartState {
+  return {
+    manifest,
+    modifiedAfterCheck: operation === 'prepare' ? new Set<string>() : new Set(modifiedAfterCheck)
   }
 }
 
@@ -989,13 +1083,18 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
       runtimePageIdsRef.current = { ...built.runtimePageIds }
       activePlanRef.current = built.plan
       activeSourceIdentitiesRef.current = [...built.sourceIdentities]
-      acceptManifest(incoming)
+      const operationStart = translationOperationStartState(
+        operation,
+        incoming,
+        modifiedAfterCheckRef.current
+      )
+      acceptManifest(operationStart.manifest)
       provenanceEpochRef.current++
-      modifiedAfterCheckRef.current = new Set()
+      modifiedAfterCheckRef.current = operationStart.modifiedAfterCheck
       if (mountedRef.current) {
         setRunning(true)
         setError(null)
-        setModifiedAfterCheck(new Set())
+        setModifiedAfterCheck(new Set(operationStart.modifiedAfterCheck))
       }
 
       const publishManifest = epochBoundManifestCallback(
@@ -1252,28 +1351,22 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
     (candidatePageIds: readonly string[], reason: string): void => {
       const current = manifestRef.current
       if (!current) return
-      const candidateSet = new Set(
-        candidatePageIds.filter((pageId) => current.pages.some((page) => page.pageId === pageId))
+      const optimistic = optimisticallyInvalidateTranslationMutation(
+        current,
+        candidatePageIds,
+        modifiedAfterCheckRef.current
       )
-      if (candidateSet.size === 0) return
+      if (optimistic.affectedPageIds.length === 0) return
       provenanceEpochRef.current++
-      const affectedPageIds = [...candidateSet]
-      const checkedPageIds = current.pages
-        .filter(
-          (page) => candidateSet.has(page.pageId) && pageHasCheckedTranslationProvenance(page)
-        )
-        .map((page) => page.pageId)
-
-      if (checkedPageIds.length > 0) {
-        const next = new Set(modifiedAfterCheckRef.current)
-        for (const pageId of checkedPageIds) next.add(pageId)
-        modifiedAfterCheckRef.current = next
-        if (mountedRef.current) setModifiedAfterCheck(new Set(next))
+      modifiedAfterCheckRef.current = optimistic.modifiedAfterCheck
+      if (optimistic.checkedPageIds.length > 0 && mountedRef.current) {
+        setModifiedAfterCheck(new Set(optimistic.modifiedAfterCheck))
       }
       if (current.state === 'applied' || current.state === 'cancelled') return
 
       const epoch = ++operationIdRef.current
       operationControllerRef.current?.abort()
+      acceptManifest(optimistic.manifest)
       const pending = operationPromiseRef.current
       if (mountedRef.current) setError(reason)
       void (async () => {
@@ -1283,8 +1376,8 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
             currentEpoch: () => operationIdRef.current,
             pendingOperation: pending,
             jobId: current.jobId,
-            affectedPageIds,
-            checkedPageIds,
+            affectedPageIds: optimistic.affectedPageIds,
+            checkedPageIds: optimistic.checkedPageIds,
             fallbackManifest: current,
             readPersisted: (jobId) => translationJobStore.readManifest(jobId),
             persist: (manifest) => translationJobStore.writeManifest(manifest)
@@ -1352,16 +1445,37 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
   }, [manifest, modifiedAfterCheck])
 
   const captureForExport = useCallback(
-    (orderedRuntimePageIds: readonly string[]): TranslationExportSnapshot | null => {
+    (
+      orderedRuntimePageIds: readonly string[],
+      modifiedRuntimePageIds: readonly string[]
+    ): TranslationExportSnapshot | null => {
       const current = manifestRef.current
       if (!current) return null
-      return captureTranslationExportSnapshot({
+      let captured = captureTranslationExportSnapshotForRuntimeMutations({
         manifest: current,
         runtimePageIds: { ...runtimePageIdsRef.current },
         modifiedAfterCheck: new Set(modifiedAfterCheckRef.current),
+        modifiedRuntimePageIds: [...modifiedRuntimePageIds],
         orderedRuntimePageIds: [...orderedRuntimePageIds],
         provenanceEpoch: provenanceEpochRef.current
       })
+      if (!captured.snapshot) return null
+      if (captured.modifiedAfterCheck.size !== modifiedAfterCheckRef.current.size) {
+        modifiedAfterCheckRef.current = captured.modifiedAfterCheck
+        provenanceEpochRef.current++
+        if (mountedRef.current) {
+          setModifiedAfterCheck(new Set(captured.modifiedAfterCheck))
+        }
+        captured = captureTranslationExportSnapshotForRuntimeMutations({
+          manifest: current,
+          runtimePageIds: { ...runtimePageIdsRef.current },
+          modifiedAfterCheck: captured.modifiedAfterCheck,
+          modifiedRuntimePageIds: [],
+          orderedRuntimePageIds: [...orderedRuntimePageIds],
+          provenanceEpoch: provenanceEpochRef.current
+        })
+      }
+      return captured.snapshot
     },
     []
   )
