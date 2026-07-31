@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { after, before, test } from 'node:test'
 import { createCanvas, DOMMatrix, ImageData, Path2D } from '@napi-rs/canvas'
 import 'pdfjs-dist/legacy/build/pdf.mjs'
 import { createServer } from 'vite'
 
 let server
+let abandonTranslationManifestForPreparationMutation
+let createTranslationJobStore
+let epochBoundManifestCallback
 let makeManifest
 let matchRecoverableTranslationJob
+let mappedDurablePageIds
+let missingMappedDurablePageIds
+let settlePreparationMutation
+let translatePageAgainstFrozenSource
 let translationGuaranteeLabels
 let translationJobControls
 let translationPageProvenance
@@ -36,8 +46,17 @@ before(async () => {
     logLevel: 'silent'
   })
   ;({ makeManifest } = await server.ssrLoadModule('/src/renderer/src/translation/types.ts'))
+  ;({ createTranslationJobStore } = await server.ssrLoadModule(
+    '/src/main/translation-job-store.ts'
+  ))
   ;({
+    abandonTranslationManifestForPreparationMutation,
+    epochBoundManifestCallback,
     matchRecoverableTranslationJob,
+    mappedDurablePageIds,
+    missingMappedDurablePageIds,
+    settlePreparationMutation,
+    translatePageAgainstFrozenSource,
     translationGuaranteeLabels,
     translationJobControls,
     translationPageProvenance,
@@ -64,6 +83,14 @@ function manifest(pageIds = ['page-1']) {
     model: 'mock',
     now: new Date('2026-07-30T09:00:00Z')
   })
+}
+
+function deferred() {
+  let resolve
+  const promise = new Promise((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
 }
 
 test('the UI never labels structural QA as translation verified', () => {
@@ -262,6 +289,263 @@ test('the job-scoped response cache rejects bytes that do not attest their respo
   const bytes = new TextEncoder().encode('{"replacements":[]}')
 
   assert.equal(await validatedResponseCacheEntry('a'.repeat(64), 'b'.repeat(64), bytes), null)
+})
+
+test('a source identity changed after preflight is rejected before a provider call', async () => {
+  let providerCalls = 0
+  const frozen = [
+    {
+      pageId: 'durable-page',
+      runtimePageId: 'runtime-page',
+      sourceHash: 'a'.repeat(64),
+      sourcePageIndex: 0,
+      revision: 'source-before'
+    }
+  ]
+
+  for (const current of [
+    {
+      sourceHash: 'b'.repeat(64),
+      sourcePageIndex: 0,
+      revision: 'source-before'
+    },
+    {
+      sourceHash: 'a'.repeat(64),
+      sourcePageIndex: 1,
+      revision: 'source-before'
+    },
+    {
+      sourceHash: 'a'.repeat(64),
+      sourcePageIndex: 0,
+      revision: 'source-after'
+    }
+  ]) {
+    await assert.rejects(
+      () =>
+        translatePageAgainstFrozenSource({
+          pageId: 'durable-page',
+          sourceIdentities: frozen,
+          readCurrent: async () => current,
+          signal: new AbortController().signal,
+          translate: async () => {
+            providerCalls += 1
+            return {
+              requestHash: 'c'.repeat(64),
+              responseHash: 'd'.repeat(64),
+              replacements: []
+            }
+          }
+        }),
+      /changed after preflight.*durable-page/i
+    )
+  }
+  assert.equal(providerCalls, 0)
+})
+
+test('pending and translated mutations wait for persistence and cannot publish ready late', async () => {
+  for (const state of ['pending', 'translated']) {
+    const progress = manifest()
+    progress.state = 'running'
+    progress.pages[0].state = state
+    if (state === 'translated') {
+      progress.pages[0].requestHash = 'b'.repeat(64)
+      progress.pages[0].responseHash = 'c'.repeat(64)
+    }
+
+    const lateReady = structuredClone(progress)
+    lateReady.state = 'ready'
+    lateReady.guarantees.pdfStructure = 'passed'
+    lateReady.pages[0].state = 'candidate-ready'
+    lateReady.pages[0].candidateHash = 'd'.repeat(64)
+
+    let epoch = 1
+    const controller = new AbortController()
+    const published = []
+    const persisted = []
+    const persistence = deferred()
+    const publishForOperation = epochBoundManifestCallback(
+      1,
+      () => epoch,
+      controller.signal,
+      (next) => published.push(next)
+    )
+    const pendingOperation = (async () => {
+      await persistence.promise
+      publishForOperation(lateReady)
+    })()
+
+    epoch = 2
+    controller.abort()
+    const settling = settlePreparationMutation({
+      epoch: 2,
+      currentEpoch: () => epoch,
+      pendingOperation,
+      jobId: progress.jobId,
+      affectedPageIds: ['page-1'],
+      fallbackManifest: progress,
+      readPersisted: async () => progress,
+      persist: async (next) => persisted.push(next)
+    })
+    persistence.resolve()
+    const abandoned = await settling
+
+    assert.equal(
+      published.some((next) => next.state === 'ready'),
+      false
+    )
+    assert.equal(abandoned.state, 'cancelled')
+    assert.equal(abandoned.pages[0].state, 'failed')
+    assert.equal(abandoned.pages[0].requestHash, undefined)
+    assert.equal(abandoned.pages[0].responseHash, undefined)
+    assert.equal(abandoned.pages[0].candidateHash, undefined)
+    assert.deepEqual(abandoned.pages[0].issues, [
+      {
+        code: 'page-geometry',
+        severity: 'blocking',
+        pageId: 'page-1',
+        message: 'Source page changed during translation preparation'
+      }
+    ])
+    assert.deepEqual(persisted, [abandoned])
+  }
+})
+
+test('a mapped page deletion fails preparation without inventing post-check QA', async () => {
+  const progress = manifest()
+  progress.state = 'running'
+  const runtimeMap = { 'page-1': 'runtime-page' }
+  const affected = missingMappedDurablePageIds(runtimeMap, new Set())
+
+  assert.deepEqual(mappedDurablePageIds(runtimeMap, ['runtime-page']), ['page-1'])
+  assert.deepEqual(affected, ['page-1'])
+
+  const abandoned = abandonTranslationManifestForPreparationMutation(progress, affected)
+  assert.equal(abandoned.state, 'cancelled')
+  assert.equal(abandoned.pages[0].state, 'failed')
+  assert.deepEqual(abandoned.pages[0].issues, [
+    {
+      code: 'page-geometry',
+      severity: 'blocking',
+      pageId: 'page-1',
+      message: 'Source page changed during translation preparation'
+    }
+  ])
+  assert.equal(abandoned.guarantees.pdfStructure, 'pending')
+})
+
+test('a late candidate snapshot is stripped when a pre-check mutation abandons preparation', async () => {
+  const atMutation = manifest()
+  atMutation.state = 'running'
+  atMutation.pages[0].state = 'translated'
+  atMutation.pages[0].requestHash = 'b'.repeat(64)
+  atMutation.pages[0].responseHash = 'c'.repeat(64)
+  const lateReady = structuredClone(atMutation)
+  lateReady.state = 'ready'
+  lateReady.guarantees.pdfStructure = 'passed'
+  lateReady.pages[0].state = 'candidate-ready'
+  lateReady.pages[0].candidateHash = 'd'.repeat(64)
+
+  const persisted = []
+  const abandoned = await settlePreparationMutation({
+    epoch: 2,
+    currentEpoch: () => 2,
+    pendingOperation: Promise.resolve(),
+    jobId: atMutation.jobId,
+    affectedPageIds: ['page-1'],
+    checkedPageIds: [],
+    fallbackManifest: atMutation,
+    readPersisted: async () => lateReady,
+    persist: async (next) => persisted.push(next)
+  })
+
+  assert.equal(abandoned.state, 'cancelled')
+  assert.equal(abandoned.pages[0].state, 'failed')
+  assert.equal(abandoned.pages[0].requestHash, undefined)
+  assert.equal(abandoned.pages[0].responseHash, undefined)
+  assert.equal(abandoned.pages[0].candidateHash, undefined)
+  assert.deepEqual(abandoned.pages[0].issues, [
+    {
+      code: 'page-geometry',
+      severity: 'blocking',
+      pageId: 'page-1',
+      message: 'Source page changed during translation preparation'
+    }
+  ])
+  assert.equal(translationPageProvenance(abandoned, 'page-1'), null)
+  assert.deepEqual(persisted, [abandoned])
+})
+
+test('the real store accepts late candidate abandonment and removes its staged artifact', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfx-task8-mutation-'))
+  const now = new Date('2026-07-30T09:00:00Z')
+  const store = createTranslationJobStore(root, () => new Date(now))
+  try {
+    const preflight = manifest()
+    const running = structuredClone(preflight)
+    running.state = 'running'
+    running.pages[0].sourceHash = '1'.repeat(64)
+    running.pages[0].sourcePageIndex = 0
+    const translated = structuredClone(running)
+    translated.pages[0].state = 'translated'
+    translated.pages[0].requestHash = '2'.repeat(64)
+    translated.pages[0].responseHash = '3'.repeat(64)
+    const ready = structuredClone(translated)
+    ready.state = 'ready'
+    ready.guarantees.pdfStructure = 'passed'
+    ready.pages[0].state = 'candidate-ready'
+    const candidateBytes = new Uint8Array([1])
+    const candidateHash = createHash('sha256').update(candidateBytes).digest('hex')
+    ready.pages[0].candidateHash = candidateHash
+
+    await store.writeManifest(preflight)
+    await store.writeManifest(running)
+    await store.writeManifest(translated)
+    await store.writeManifest(ready)
+    await store.writeArtifact(ready.jobId, candidateHash, candidateBytes, 'candidate.pdf')
+
+    const abandoned = await settlePreparationMutation({
+      epoch: 2,
+      currentEpoch: () => 2,
+      pendingOperation: Promise.resolve(),
+      jobId: ready.jobId,
+      affectedPageIds: ['page-1'],
+      checkedPageIds: [],
+      fallbackManifest: translated,
+      readPersisted: (jobId) => store.readManifest(jobId),
+      persist: (next) => store.writeManifest(next)
+    })
+
+    assert.equal(abandoned.state, 'cancelled')
+    assert.equal(abandoned.pages[0].state, 'failed')
+    assert.equal(abandoned.pages[0].candidateHash, undefined)
+    assert.equal(abandoned.pages[0].issues[0].code, 'page-geometry')
+    assert.match(abandoned.pages[0].issues[0].message, /changed during translation preparation/i)
+    assert.equal(await store.readArtifact(ready.jobId, candidateHash, 'candidate.pdf'), null)
+    assert.equal((await store.readManifest(ready.jobId)).state, 'cancelled')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a repeated mutation preserves an existing modified-after-check invalidation', () => {
+  const invalidated = manifest()
+  invalidated.state = 'failed'
+  invalidated.pages[0].state = 'failed'
+  invalidated.pages[0].requestHash = 'b'.repeat(64)
+  invalidated.pages[0].responseHash = 'c'.repeat(64)
+  invalidated.pages[0].issues = [
+    {
+      code: 'modified-after-check',
+      severity: 'blocking',
+      pageId: 'page-1',
+      message: 'Page changed after candidate checks'
+    }
+  ]
+
+  const next = abandonTranslationManifestForPreparationMutation(invalidated, ['page-1'])
+
+  assert.equal(next.state, 'failed')
+  assert.deepEqual(next.pages[0].issues, invalidated.pages[0].issues)
 })
 
 test('the translation work surface exposes explicit actions and accessible live status', () => {
