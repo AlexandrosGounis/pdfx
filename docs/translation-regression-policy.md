@@ -26,10 +26,14 @@ the headless translation regression corpus before they become blocking.
   their superscript baseline and move them after the translated text.
 - Keep structured citation runs unchanged, including their text and style, and re-anchor them
   after the translated run instead of translating or flattening them into surrounding prose.
+- Recognize adjacent citation markers in plain digits, Unicode superscripts, bracketed or
+  parenthesized numbers, and common footnote symbols. Re-anchor each marker exactly once.
 - Resolve the resources actually referenced by Form XObjects. Do not assume that every
   overlapping form contains removable text.
 - Resolve font resources recursively through nested Form XObjects. A font inherited or referenced
   below the page resource dictionary must remain discoverable for extraction and rewriting.
+- Traverse every actually referenced Form XObject without a fixed depth cutoff. Guard cycles by
+  object identity so a deep or mutually recursive resource graph terminates without hiding fonts.
 - Redact surgically: remove the target text while preserving form artwork, decorations,
   backgrounds, photographs, and original colours.
 - Keep a rewritten PDF editable and translatable again. Font aliases and text state created by a
@@ -61,6 +65,13 @@ the headless translation regression corpus before they become blocking.
   the lightweight manifest for retry or expiry and must not claim provenance was finalized.
 - Compare annotations and links during QA, including their counts, targets, page associations, and
   rectangles. A visually similar page is not equivalent if its interactive navigation changed.
+- Compare the complete semantic annotation graph, including additional and chained actions,
+  scripts, files, flags, fields, contents, and page references. Unreadable, cyclic, or oversized
+  payloads must fail closed instead of being treated as equal.
+- Preserve legacy and NameTree destinations as well as direct and named GoTo links. Carry
+  hash-attested page provenance through one-page candidates, remap cross-page targets only after
+  the final document is assembled, remove private provenance keys, and block missing or ambiguous
+  targets.
 - Preserve active form values when Apply replaces a shared multi-page source with one candidate
   source per page. Keep both original and candidate source keys so Apply, Undo, and Redo all fill
   and invalidate export provenance consistently.
@@ -68,6 +79,8 @@ the headless translation regression corpus before they become blocking.
   visible, retain their lineage through pending or rejected manifest persistence; never write an
   ordinary export, cancel the job, or delete its record until applied provenance is durable and
   its PDF plus sidecar are finalized.
+- Apply the same translation capture gate and provenance finalization to every writable export
+  surface, including PDF, PDFX, and ZIP. A blocked capture must cause zero file writes.
 - Serialize prepare, Apply, Cancel, and Discard behind one synchronous mutex. Cancel may preempt
   preparation, but it must not race Apply; while Cancel or Discard is active, Apply and Discard
   attempts must have no side effects.
