@@ -183,6 +183,56 @@ const styleFontKey = (s: PageSegment): string =>
     s.condensed ? 'c' : ''
   ].join('|')
 
+function adjacentMarkerAnchor(
+  candidate: PageSegment,
+  replacements: SegmentReplacement[],
+  visualWidth: number
+): PageSegment | undefined {
+  if (!/^(?:\d+|[*†‡]+)$/u.test(candidate.text.trim())) return undefined
+  return replacements
+    .map((replacement) => replacement.segment)
+    .filter((segment) => {
+      if (segment.block !== candidate.block || candidate.fontSize > 0.75 * segment.fontSize) {
+        return false
+      }
+      const anchorEnd = segment.baselineX + segment.widthPts / visualWidth
+      const horizontalGap = Math.abs(candidate.baselineX - anchorEnd) * visualWidth
+      const verticalOverlap =
+        Math.min(segment.rect.y + segment.rect.h, candidate.rect.y + candidate.rect.h) -
+        Math.max(segment.rect.y, candidate.rect.y)
+      return horizontalGap <= 0.35 * segment.fontSize && verticalOverlap > 0
+    })
+    .sort((a, b) => {
+      const aEnd = a.baselineX + a.widthPts / visualWidth
+      const bEnd = b.baselineX + b.widthPts / visualWidth
+      return Math.abs(candidate.baselineX - aEnd) - Math.abs(candidate.baselineX - bEnd)
+    })[0]
+}
+
+/**
+ * Structured providers return every source segment, including unchanged superscripts. Give a
+ * small adjacent marker its anchor's line before fitting so the normal line chain moves it after
+ * translated text. The replacement itself is rewritten in place: it is never appended or drawn
+ * twice, and its original baseline remains intact.
+ */
+function reanchorReplacementMarkers(
+  replacements: SegmentReplacement[],
+  allSegments: PageSegment[],
+  visualWidth: number
+): SegmentReplacement[] {
+  const sourceByIndex = new Map(allSegments.map((segment) => [segment.index, segment]))
+  return replacements.map((replacement) => {
+    const source = sourceByIndex.get(replacement.segment.index) ?? replacement.segment
+    const anchor = adjacentMarkerAnchor(source, replacements, visualWidth)
+    return anchor
+      ? {
+          ...replacement,
+          segment: { ...replacement.segment, line: anchor.line }
+        }
+      : replacement
+  })
+}
+
 /**
  * Unchanged segments that share a line with a replacement. Translated text rarely has the
  * original's width, so anything anchored further along the line (a styled metric, a bold
@@ -209,24 +259,7 @@ export function lineFillReplacements(
     ) {
       continue
     }
-    const anchor = replacements
-      .map((r) => r.segment)
-      .filter((segment) => {
-        if (segment.block !== candidate.block || candidate.fontSize > 0.75 * segment.fontSize) {
-          return false
-        }
-        const anchorEnd = segment.baselineX + segment.widthPts / visualWidth
-        const horizontalGap = Math.abs(candidate.baselineX - anchorEnd) * visualWidth
-        const verticalOverlap =
-          Math.min(segment.rect.y + segment.rect.h, candidate.rect.y + candidate.rect.h) -
-          Math.max(segment.rect.y, candidate.rect.y)
-        return horizontalGap <= 0.35 * segment.fontSize && verticalOverlap > 0
-      })
-      .sort((a, b) => {
-        const aEnd = a.baselineX + a.widthPts / visualWidth
-        const bEnd = b.baselineX + b.widthPts / visualWidth
-        return Math.abs(candidate.baselineX - aEnd) - Math.abs(candidate.baselineX - bEnd)
-      })[0]
+    const anchor = adjacentMarkerAnchor(candidate, replacements, visualWidth)
     if (!anchor) continue
     fill.push({
       segment: { ...candidate, line: anchor.line },
@@ -352,10 +385,15 @@ export async function rewritePageSegmentsDetailed(
   options: RewriteOptions = {}
 ): Promise<{ bytes: Uint8Array; diagnostics: RewriteDiagnostics }> {
   const coverOnly = options.coverOnly === true
-  const lineFill = coverOnly ? [] : lineFillReplacements(replacements, allSegments, entry.width)
+  const anchoredReplacements = coverOnly
+    ? replacements
+    : reanchorReplacementMarkers(replacements, allSegments, entry.width)
+  const lineFill = coverOnly
+    ? []
+    : lineFillReplacements(anchoredReplacements, allSegments, entry.width)
   const { doc, glyphs, bytes, sampler } = await scrubbedPageDoc(
     entry,
-    replacements.map((r) => r.segment.rect),
+    anchoredReplacements.map((r) => r.segment.rect),
     lineFill.map((r) => r.segment.rect),
     coverOnly
   )
@@ -371,7 +409,7 @@ export async function rewritePageSegmentsDetailed(
   // The line-fill only applies when the surgical path ran (bytes is set): the cover fallback
   // never erased those neighbours, so redrawing them would double the text.
   const surgical = bytes !== null
-  const requested = replacements.map((replacement) => ({
+  const requested = anchoredReplacements.map((replacement) => ({
     ...replacement,
     fixed: replacement.text === replacement.segment.text
   }))

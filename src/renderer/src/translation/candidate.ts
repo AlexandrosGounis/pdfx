@@ -10,6 +10,7 @@ import {
 import type { TranslatedPageResponse } from './provider'
 import { sha256 } from './hash'
 import { comparePageArtwork } from './qa-artwork'
+import { annotationIntegrityMessage } from './qa-annotations'
 import {
   readEffectivePageGeometry,
   unreadableReplacementGlyphs,
@@ -173,9 +174,15 @@ export async function validatePageCandidate(
     const [candidateEntry] = pagesFromSource(candidateSource.source, candidateSource.sizes, [0])
     const candidateSegments = await extractPageSegments(candidateEntry)
     const candidatePage = await candidateSource.source.pdf.getPage(1)
-    const [sourceGeometry, candidateGeometry] = await Promise.all([
+    const [sourceGeometry, candidateGeometry, annotationIssue] = await Promise.all([
       readEffectivePageGeometry(input.entry.source.bytes, input.entry.pageIndex),
-      readEffectivePageGeometry(ownedBytes, 0)
+      readEffectivePageGeometry(ownedBytes, 0),
+      annotationIntegrityMessage({
+        sourceBytes: input.entry.source.bytes,
+        sourcePageIndex: input.entry.pageIndex,
+        candidateBytes: ownedBytes,
+        candidatePageIndex: 0
+      })
     ])
     issues.push(
       ...validateCandidateGeometry({
@@ -187,6 +194,9 @@ export async function validatePageCandidate(
         replacements: input.response.replacements
       })
     )
+    if (annotationIssue) {
+      issues.push(blockingIssue(input.pageId, 'page-geometry', annotationIssue))
+    }
 
     const unreadableGlyphs = await unreadableReplacementGlyphs(
       candidatePage,

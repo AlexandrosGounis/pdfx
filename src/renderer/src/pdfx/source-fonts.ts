@@ -1,12 +1,14 @@
 import { PDFHexString, PDFName, PDFRawStream, PDFString, decodePDFRawStream } from 'pdf-lib'
 import type { PDFContext, PDFDict, PDFDocument } from 'pdf-lib'
 import { asArray, asDict, asName, resolve } from './redact/lookup'
+import { readContent } from './redact/page-content'
+import { tokenizeContent } from './redact/tokens'
 
 const name = PDFName.of.bind(PDFName)
+const MAX_FORM_DEPTH = 8
 
 /** Subset tags ("ABCDEF+Frutiger") vary per subset of the same face; match without them. */
-export const normalizeFontName = (ps: string): string =>
-  ps.replace(/^[A-Z]{6}\+/, '').toLowerCase()
+export const normalizeFontName = (ps: string): string => ps.replace(/^[A-Z]{6}\+/, '').toLowerCase()
 
 /**
  * A font program found in the page resources. Decoding is deferred and memoized: pages
@@ -17,7 +19,10 @@ export interface SourceFontProgram {
 }
 
 /** BaseFont may legally be a name, and readers tolerate a string; accept both. */
-const asFontName = (context: PDFContext, obj: Parameters<typeof resolve>[1]): string | undefined => {
+const asFontName = (
+  context: PDFContext,
+  obj: Parameters<typeof resolve>[1]
+): string | undefined => {
   const named = asName(context, obj)
   if (named !== undefined) return named
   const value = resolve(context, obj)
@@ -80,10 +85,11 @@ function fontEntry(
 }
 
 /**
- * Font programs of a page's /Font resources, keyed by every normalized name each font is
- * known by. A name can map to several programs (two subsets of one face, or distinct fonts
- * sharing a BaseFont) — callers try candidates in order until one covers their text.
- * Best effort: anything unreadable is simply absent.
+ * Font programs reachable from a page: direct /Font resources plus the resources of Form
+ * XObjects that its content actually paints, recursively. Programs are keyed by every normalized
+ * name each font is known by. A name can map to several programs (two subsets of one face, or
+ * distinct fonts sharing a BaseFont) — callers try candidates in order until one covers their
+ * text. Best effort: anything unreadable is simply absent.
  */
 export function extractPageFontFiles(
   doc: PDFDocument,
@@ -93,19 +99,76 @@ export function extractPageFontFiles(
   try {
     const page = doc.getPage(pageIndex)
     const context = doc.context
-    const fonts = asDict(context, page.node.Resources()?.get(name('Font')))
-    if (!fonts) return files
-    for (const [, value] of fonts.entries()) {
-      const dict = asDict(context, value)
-      if (!dict) continue
-      const entry = fontEntry(context, dict)
-      if (!entry) continue
-      for (const alias of new Set(entry.aliases.map(normalizeFontName))) {
-        const list = files.get(alias) ?? []
-        list.push(entry.program)
-        files.set(alias, list)
+    const seenFonts = new Set<PDFDict>()
+    const seenForms = new Set<PDFRawStream>()
+
+    const collectFonts = (resources: PDFDict | undefined): void => {
+      const fonts = resources ? asDict(context, resources.get(name('Font'))) : undefined
+      if (!fonts) return
+      for (const [, value] of fonts.entries()) {
+        const dict = asDict(context, value)
+        if (!dict || seenFonts.has(dict)) continue
+        seenFonts.add(dict)
+        const entry = fontEntry(context, dict)
+        if (!entry) continue
+        for (const alias of new Set(entry.aliases.map(normalizeFontName))) {
+          const list = files.get(alias) ?? []
+          if (!list.includes(entry.program)) list.push(entry.program)
+          files.set(alias, list)
+        }
       }
     }
+
+    const referencedForms = (
+      resources: PDFDict | undefined,
+      content: Uint8Array | null,
+      depth: number
+    ): void => {
+      collectFonts(resources)
+      if (!resources || !content || depth >= MAX_FORM_DEPTH) return
+      const tokens = tokenizeContent(content)
+      if (!tokens) return
+      const referenced = new Set<string>()
+      let pendingName: string | null = null
+      for (const token of tokens) {
+        if (token.type === 'name') {
+          pendingName = token.value
+          continue
+        }
+        if (token.type !== 'op') continue
+        if (token.value === 'Do' && pendingName) referenced.add(pendingName)
+        pendingName = null
+      }
+      const xobjects = asDict(context, resources.get(name('XObject')))
+      if (!xobjects) return
+      for (const xobjectName of referenced) {
+        const target = resolve(context, xobjects.get(name(xobjectName)))
+        if (
+          !(target instanceof PDFRawStream) ||
+          asName(context, target.dict.get(name('Subtype'))) !== 'Form' ||
+          seenForms.has(target)
+        ) {
+          continue
+        }
+        seenForms.add(target)
+        let nestedContent: Uint8Array
+        try {
+          nestedContent = decodePDFRawStream(target).decode()
+        } catch {
+          continue
+        }
+        const nestedResources = asDict(context, target.dict.get(name('Resources'))) ?? resources
+        referencedForms(nestedResources, nestedContent, depth + 1)
+      }
+    }
+
+    let pageContent: Uint8Array | null = null
+    try {
+      pageContent = readContent(context, page)
+    } catch {
+      // Keep page-level fonts even when the content stream cannot be decoded.
+    }
+    referencedForms(page.node.Resources(), pageContent, 0)
   } catch {
     // A malformed resource tree falls back to substitution, never to a failed replacement.
   }

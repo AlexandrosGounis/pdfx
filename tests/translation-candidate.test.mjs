@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { after, before, test } from 'node:test'
 import { createCanvas, DOMMatrix, ImageData, Path2D } from '@napi-rs/canvas'
 import fontkit from '@pdf-lib/fontkit'
-import { PDFDocument, degrees } from 'pdf-lib'
+import { PDFDocument, PDFName, PDFString, degrees } from 'pdf-lib'
 import 'pdfjs-dist/legacy/build/pdf.mjs'
 import { createServer } from 'vite'
 import {
@@ -83,10 +83,10 @@ after(async () => {
   globalThis.Path2D = originalPath2D
 })
 
-async function pageFixture(name, pageId = name) {
+async function pageFixture(name, pageId = name, pageIndex = 0) {
   const bytes = Uint8Array.from(await buildTranslationFixture(name))
   const { source, sizes } = await loadSource(bytes)
-  const [entry] = pagesFromSource(source, sizes, [0])
+  const [entry] = pagesFromSource(source, sizes, [pageIndex])
   entry.id = pageId
   const segments = await extractPageSegments(entry)
   return { bytes, entry, segments }
@@ -300,6 +300,261 @@ test('blocks unknown, missing, duplicate, and reordered replacement indices befo
     } finally {
       await disposeFixture(citation)
     }
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('reanchors a complete unchanged superscript response once beside translated text', async () => {
+  const fixture = await pageFixture('superscript-citation')
+  try {
+    const sourceMain = fixture.segments.find((segment) => segment.text !== '5')
+    const sourceNote = fixture.segments.find((segment) => segment.text === '5')
+    assert.ok(sourceMain)
+    assert.ok(sourceNote)
+    assert.ok(Math.abs(sourceMain.baselineX * fixture.entry.width - 42) < 0.1)
+    assert.ok(Math.abs(sourceNote.baselineX * fixture.entry.width - 225) < 0.1)
+
+    const candidate = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response: responseFor(fixture.segments, (segment) =>
+        segment.text === '5' ? '5' : 'into 2 categories'
+      )
+    })
+    assert.equal(await isCandidateEligible(candidate), true, JSON.stringify(candidate.issues))
+    assert.equal(candidate.guarantees.pdfStructure, 'passed')
+
+    const loaded = await loadSource(candidate.bytes)
+    try {
+      const [entry] = pagesFromSource(loaded.source, loaded.sizes, [0])
+      const segments = await extractPageSegments(entry)
+      const translated = segments.find((segment) => segment.text === 'into 2 categories')
+      const notes = segments.filter((segment) => segment.text === '5')
+      assert.ok(translated)
+      assert.equal(notes.length, 1)
+      const note = notes[0]
+      const translatedRight = translated.baselineX * entry.width + translated.widthPts
+      const horizontalGap = note.baselineX * entry.width - translatedRight
+      assert.ok(
+        Math.abs(horizontalGap) < 2,
+        `superscript gap ${horizontalGap.toFixed(3)}pt must stay beside translated text`
+      )
+      assert.ok(note.baselineX * entry.width < 210, 'superscript must move from source x=225')
+      const sourceBaselineDelta =
+        (sourceNote.baselineY - sourceMain.baselineY) * fixture.entry.height
+      const candidateBaselineDelta = (note.baselineY - translated.baselineY) * entry.height
+      assert.ok(
+        Math.abs(candidateBaselineDelta - sourceBaselineDelta) < 0.75,
+        `superscript baseline delta changed from ${sourceBaselineDelta.toFixed(3)}pt to ${candidateBaselineDelta.toFixed(3)}pt`
+      )
+    } finally {
+      await loaded.source.pdf.destroy()
+    }
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('rewrites a nested-Form segment without reporting a font fallback', async () => {
+  const fixture = await pageFixture('nested-form-font-only')
+  try {
+    assert.equal(fixture.segments.length, 1)
+    const sourceDoc = await PDFDocument.load(fixture.bytes)
+    const pageFonts = sourceDoc.getPage(0).node.Resources()?.lookup(PDFName.of('Font'))
+    assert.equal(pageFonts?.entries().length ?? 0, 0)
+    const rewritten = await rewritePageSegmentsDetailed(
+      fixture.entry,
+      fixture.segments.map((segment) => ({
+        segment,
+        text: 'Nested form translation'
+      })),
+      fixture.segments
+    )
+    assert.deepEqual(rewritten.diagnostics.fallbackSegments, [])
+
+    const candidate = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response: responseFor(fixture.segments, () => 'Nested form translation')
+    })
+    assert.equal(await isCandidateEligible(candidate), true, JSON.stringify(candidate.issues))
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('blocks a candidate that drops source link annotations', async () => {
+  const fixture = await pageFixture('link-annotation', 'link-annotation', 1)
+  try {
+    const response = responseFor(fixture.segments)
+    const preserved = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response
+    })
+    const withoutAnnotations = await mutatePdf(preserved.bytes, (doc) => {
+      doc.getPage(0).node.delete(PDFName.of('Annots'))
+    })
+    const candidate = await validatePageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response,
+      candidateBytes: withoutAnnotations,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+
+    assert.ok(
+      candidate.issues.some(
+        (issue) =>
+          issue.severity === 'blocking' &&
+          issue.code === 'page-geometry' &&
+          /annotation/i.test(issue.message)
+      ),
+      JSON.stringify(candidate.issues)
+    )
+    assert.equal(await isCandidateEligible(candidate), false)
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('blocks changed link actions, URIs, and destinations', async () => {
+  const fixture = await pageFixture('link-annotation', 'link-annotation', 1)
+  try {
+    const response = responseFor(fixture.segments)
+    const preserved = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response
+    })
+    const changedSubtype = await mutatePdf(preserved.bytes, (doc) => {
+      const annots = doc.getPage(0).node.Annots()
+      const annotation = doc.context.lookup(annots.get(0))
+      annotation.set(PDFName.of('Subtype'), PDFName.of('Text'))
+    })
+    const changedRect = await mutatePdf(preserved.bytes, (doc) => {
+      const annots = doc.getPage(0).node.Annots()
+      const annotation = doc.context.lookup(annots.get(0))
+      annotation.set(PDFName.of('Rect'), doc.context.obj([41, 96, 172, 122]))
+    })
+    const changedAction = await mutatePdf(preserved.bytes, (doc) => {
+      const annots = doc.getPage(0).node.Annots()
+      const annotation = doc.context.lookup(annots.get(0))
+      const action = doc.context.lookup(annotation.get(PDFName.of('A')))
+      action.set(PDFName.of('S'), PDFName.of('GoTo'))
+    })
+    const changedUri = await mutatePdf(preserved.bytes, (doc) => {
+      const annots = doc.getPage(0).node.Annots()
+      const annotation = doc.context.lookup(annots.get(0))
+      const action = doc.context.lookup(annotation.get(PDFName.of('A')))
+      action.set(PDFName.of('URI'), PDFString.of('https://evil.example/changed'))
+    })
+    const changedDestination = await mutatePdf(preserved.bytes, (doc) => {
+      const page = doc.getPage(0)
+      const annots = page.node.Annots()
+      const annotation = doc.context.lookup(annots.get(1))
+      annotation.set(
+        PDFName.of('Dest'),
+        doc.context.obj([page.ref, PDFName.of('XYZ'), 12, 180, null])
+      )
+    })
+
+    for (const candidateBytes of [
+      changedSubtype,
+      changedRect,
+      changedAction,
+      changedUri,
+      changedDestination
+    ]) {
+      const candidate = await validatePageCandidate({
+        pageId: fixture.entry.id,
+        entry: fixture.entry,
+        segments: fixture.segments,
+        response,
+        candidateBytes,
+        diagnostics: {
+          minimumScale: 1,
+          fallbackSegments: [],
+          unresolvedSegments: []
+        }
+      })
+      assert.ok(
+        candidate.issues.some(
+          (issue) =>
+            issue.severity === 'blocking' &&
+            issue.code === 'page-geometry' &&
+            /annotation/i.test(issue.message)
+        ),
+        JSON.stringify(candidate.issues)
+      )
+      assert.equal(await isCandidateEligible(candidate), false)
+    }
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('keeps URI and self-destination links eligible through a real rewrite', async () => {
+  const fixture = await pageFixture('link-annotation', 'link-annotation', 1)
+  try {
+    const candidate = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response: responseFor(fixture.segments, (segment) =>
+        segment.text === 'Visit example' ? 'Visiter exemple' : 'Même page'
+      )
+    })
+
+    assert.equal(await isCandidateEligible(candidate), true, JSON.stringify(candidate.issues))
+    const loaded = await loadSource(candidate.bytes)
+    try {
+      const page = await loaded.source.pdf.getPage(1)
+      const annotations = await page.getAnnotations()
+      assert.equal(annotations.length, 2)
+      assert.equal(annotations[0].subtype, 'Link')
+      assert.equal(annotations[0].url, 'https://example.test/reference')
+      assert.deepEqual(annotations[0].rect, [40, 96, 172, 122])
+      assert.equal(annotations[1].subtype, 'Link')
+      assert.ok(annotations[1].dest)
+    } finally {
+      await loaded.source.pdf.destroy()
+    }
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('fails closed when an internal destination points to a page absent from the candidate', async () => {
+  const fixture = await pageFixture('cross-page-link', 'cross-page-link', 1)
+  try {
+    const candidate = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response: responseFor(fixture.segments, () => 'Aller à la destination')
+    })
+
+    assert.ok(
+      candidate.issues.some(
+        (issue) =>
+          issue.severity === 'blocking' &&
+          issue.code === 'page-geometry' &&
+          /annotation/i.test(issue.message)
+      ),
+      JSON.stringify(candidate.issues)
+    )
+    assert.equal(await isCandidateEligible(candidate), false)
   } finally {
     await disposeFixture(fixture)
   }

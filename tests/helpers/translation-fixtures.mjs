@@ -1,13 +1,13 @@
 import fs from 'node:fs'
 import fontkit from '@pdf-lib/fontkit'
-import { PDFDocument, PDFName, rgb } from 'pdf-lib'
+import { PDFDocument, PDFName, PDFString, rgb } from 'pdf-lib'
 
 const fontBytes = () => fs.readFileSync('resources/pdf/DejaVuSans.ttf')
 
-async function documentWithFont() {
+async function documentWithFont(customName) {
   const doc = await PDFDocument.create()
   doc.registerFontkit(fontkit)
-  const font = await doc.embedFont(fontBytes())
+  const font = await doc.embedFont(fontBytes(), customName ? { customName } : undefined)
   return { doc, font }
 }
 
@@ -61,8 +61,108 @@ export function superscriptCitationFixture() {
 async function buildSuperscriptCitation() {
   const { doc, font } = await documentWithFont()
   const page = doc.addPage([420, 180])
-  page.drawText('classées en 2 catégories', { x: 42, y: 90, size: 16, font })
+  page.drawText('classées en 2 catégories', { x: 42, y: 90, size: 15, font })
   page.drawText('5', { x: 225, y: 101, size: 8, font })
+  return doc.save()
+}
+
+async function buildNestedFormFontOnly() {
+  const { doc, font } = await documentWithFont('DejaVuSans')
+  const unusedFont = await doc.embedFont(fontBytes(), { customName: 'UnusedFont' })
+  const page = doc.addPage([420, 180])
+  const context = doc.context
+  const inner = context.flateStream(
+    `BT /${font.name} 18 Tf 42 90 Td ${font.encodeText('Nested form source').toString()} Tj ET`,
+    {
+      Type: 'XObject',
+      Subtype: 'Form',
+      FormType: 1,
+      BBox: [0, 0, 420, 180],
+      Resources: context.obj({
+        Font: { [font.name]: font.ref }
+      })
+    }
+  )
+  const innerRef = context.register(inner)
+  const outer = context.flateStream('/Inner Do', {
+    Type: 'XObject',
+    Subtype: 'Form',
+    FormType: 1,
+    BBox: [0, 0, 420, 180],
+    Resources: context.obj({
+      XObject: { Inner: innerRef }
+    })
+  })
+  const outerRef = context.register(outer)
+  const unused = context.flateStream(
+    `BT /${unusedFont.name} 18 Tf 42 40 Td ${unusedFont.encodeText('Unused form').toString()} Tj ET`,
+    {
+      Type: 'XObject',
+      Subtype: 'Form',
+      FormType: 1,
+      BBox: [0, 0, 420, 180],
+      Resources: context.obj({
+        Font: { [unusedFont.name]: unusedFont.ref }
+      })
+    }
+  )
+  const unusedRef = context.register(unused)
+  page.node.set(
+    PDFName.of('Resources'),
+    context.obj({
+      XObject: { Outer: outerRef, Unused: unusedRef }
+    })
+  )
+  page.node.addContentStream(context.register(context.flateStream('/Outer Do')))
+  return doc.save()
+}
+
+async function buildLinkAnnotation() {
+  const { doc, font } = await documentWithFont()
+  doc.addPage([420, 180]).drawText('Leading page', { x: 42, y: 100, size: 18, font })
+  const page = doc.addPage([420, 180])
+  page.drawText('Visit example', { x: 42, y: 100, size: 18, font })
+  page.drawText('Same page', { x: 42, y: 64, size: 16, font })
+  const context = doc.context
+  const uriLink = context.obj({
+    Type: 'Annot',
+    Subtype: 'Link',
+    Rect: [40, 96, 172, 122],
+    Border: [0, 0, 0],
+    A: context.obj({
+      S: 'URI',
+      URI: PDFString.of('https://example.test/reference')
+    })
+  })
+  const selfLink = context.obj({
+    Type: 'Annot',
+    Subtype: 'Link',
+    Rect: [40, 60, 142, 84],
+    Border: [0, 0, 0],
+    Dest: context.obj([page.ref, PDFName.of('XYZ'), 0, 180, null])
+  })
+  page.node.set(
+    PDFName.of('Annots'),
+    context.obj([context.register(uriLink), context.register(selfLink)])
+  )
+  return doc.save()
+}
+
+async function buildCrossPageLink() {
+  const { doc, font } = await documentWithFont()
+  const destinationPage = doc.addPage([420, 180])
+  destinationPage.drawText('Destination page', { x: 42, y: 100, size: 18, font })
+  const page = doc.addPage([420, 180])
+  page.drawText('Go to destination', { x: 42, y: 100, size: 18, font })
+  const context = doc.context
+  const link = context.obj({
+    Type: 'Annot',
+    Subtype: 'Link',
+    Rect: [40, 96, 210, 122],
+    Border: [0, 0, 0],
+    Dest: context.obj([destinationPage.ref, PDFName.of('Fit')])
+  })
+  page.node.set(PDFName.of('Annots'), context.obj([context.register(link)]))
   return doc.save()
 }
 
@@ -142,6 +242,9 @@ export async function buildTranslationFixture(name) {
     'multi-run-reflow': buildMultiRun,
     'accent-fallback': buildAccentFallback,
     'superscript-citation': buildSuperscriptCitation,
+    'nested-form-font-only': buildNestedFormFontOnly,
+    'link-annotation': buildLinkAnnotation,
+    'cross-page-link': buildCrossPageLink,
     'form-artwork': buildFormArtwork,
     'source-colour': buildSourceColour,
     'second-pass-editability': buildSecondPass
