@@ -415,6 +415,65 @@ interface TranslationResponseArtifactStore {
 }
 
 const SHA256_HASH = /^[a-f0-9]{64}$/
+const TRANSLATION_RESPONSE_CACHE_INDEX_SCHEMA = 1
+
+interface TranslationResponseCacheIndex {
+  schema: typeof TRANSLATION_RESPONSE_CACHE_INDEX_SCHEMA
+  jobId: string
+  requestHash: string
+  responseHash: string
+}
+
+function encodeTranslationResponseCacheIndex(
+  jobId: string,
+  requestHash: string,
+  responseHash: string
+): Uint8Array {
+  return new TextEncoder().encode(
+    canonicalizeJson({
+      schema: TRANSLATION_RESPONSE_CACHE_INDEX_SCHEMA,
+      jobId,
+      requestHash,
+      responseHash
+    })
+  )
+}
+
+function decodeTranslationResponseCacheIndex(
+  bytes: Uint8Array,
+  jobId: string,
+  requestHash: string
+): TranslationResponseCacheIndex | null {
+  let parsed: unknown
+  try {
+    const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    parsed = JSON.parse(source)
+    const canonicalBytes = new TextEncoder().encode(canonicalizeJson(parsed))
+    if (
+      canonicalBytes.length !== bytes.length ||
+      canonicalBytes.some((byte, index) => byte !== bytes[index])
+    ) {
+      return null
+    }
+  } catch {
+    return null
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const record = parsed as Record<string, unknown>
+  const keys = Object.keys(record)
+  if (
+    keys.length !== 4 ||
+    !keys.every((key) => ['schema', 'jobId', 'requestHash', 'responseHash'].includes(key)) ||
+    record.schema !== TRANSLATION_RESPONSE_CACHE_INDEX_SCHEMA ||
+    record.jobId !== jobId ||
+    record.requestHash !== requestHash ||
+    typeof record.responseHash !== 'string' ||
+    !SHA256_HASH.test(record.responseHash)
+  ) {
+    return null
+  }
+  return record as unknown as TranslationResponseCacheIndex
+}
 
 export function createDurableTranslationResponseCache(
   jobId: string,
@@ -424,10 +483,14 @@ export function createDurableTranslationResponseCache(
   return {
     async read(requestHash) {
       if (!SHA256_HASH.test(requestHash)) return null
-      const durableBytes = await artifacts.readArtifact(jobId, requestHash, 'response.json')
-      if (durableBytes) {
-        const responseHash = await sha256(durableBytes)
-        return validatedResponseCacheEntry(requestHash, responseHash, durableBytes)
+      const indexBytes = await artifacts.readArtifact(jobId, requestHash, 'response.json')
+      if (indexBytes) {
+        const index = decodeTranslationResponseCacheIndex(indexBytes, jobId, requestHash)
+        if (index) {
+          const bytes = await artifacts.readArtifact(jobId, index.responseHash, 'response.json')
+          const entry = await validatedResponseCacheEntry(requestHash, index.responseHash, bytes)
+          if (entry) return entry
+        }
       }
 
       const current = currentManifest()
@@ -446,7 +509,13 @@ export function createDurableTranslationResponseCache(
       if (!(await validatedResponseCacheEntry(requestHash, responseHash, bytes))) {
         throw new Error('Translation cache response hash does not attest response bytes')
       }
-      await artifacts.writeArtifact(jobId, requestHash, 'response.json', bytes)
+      await artifacts.writeArtifact(jobId, responseHash, 'response.json', bytes)
+      await artifacts.writeArtifact(
+        jobId,
+        requestHash,
+        'response.json',
+        encodeTranslationResponseCacheIndex(jobId, requestHash, responseHash)
+      )
     }
   }
 }

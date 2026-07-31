@@ -116,6 +116,61 @@ async function temporaryRoot() {
   return root
 }
 
+function translationCacheArtifacts(store) {
+  return {
+    writeArtifact(jobId, hash, kind, bytes) {
+      return store.writeArtifact(jobId, hash, bytes, kind)
+    },
+    readArtifact(jobId, hash, kind) {
+      return store.readArtifact(jobId, hash, kind)
+    }
+  }
+}
+
+function cacheManifest(jobId) {
+  return makeManifest({
+    jobId,
+    sourceHash: 'a'.repeat(64),
+    targetLanguage: 'fr',
+    pageIds: ['page-1'],
+    provider: 'mock',
+    model: 'mock',
+    now: new Date('2026-07-30T09:00:00Z')
+  })
+}
+
+function durableTranslationCache(store, manifest) {
+  return createDurableTranslationResponseCache(
+    manifest.jobId,
+    () => manifest,
+    translationCacheArtifacts(store)
+  )
+}
+
+async function prepareCacheJob(root, jobId) {
+  const manifest = cacheManifest(jobId)
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  await store.writeManifest(manifest)
+  return { manifest, store, cache: durableTranslationCache(store, manifest) }
+}
+
+function encodedTranslationResponse(text) {
+  return new TextEncoder().encode(canonicalizeJson({ replacements: [{ segment: 0, text }] }))
+}
+
+async function translateThroughCache(cache, plan, text, onProviderCall) {
+  const translator = createPageTranslator({
+    model: 'mock:translation',
+    cache,
+    generateObject: async () => {
+      onProviderCall()
+      return { replacements: [{ segment: 0, text }] }
+    },
+    sleep: async () => {}
+  })
+  return translator.translatePage(plan, 'page-1', translator.signal)
+}
+
 function segment(text) {
   return {
     family: 'sans',
@@ -704,18 +759,10 @@ test('a provider response survives process loss before its manifest hash mapping
   const firstStore = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
   await firstStore.writeManifest(incoming)
 
-  const cacheArtifacts = (store) => ({
-    writeArtifact(jobId, hash, kind, bytes) {
-      return store.writeArtifact(jobId, hash, bytes, kind)
-    },
-    readArtifact(jobId, hash, kind) {
-      return store.readArtifact(jobId, hash, kind)
-    }
-  })
   const durableCache = createDurableTranslationResponseCache(
     jobId,
     () => incoming,
-    cacheArtifacts(firstStore)
+    translationCacheArtifacts(firstStore)
   )
   let providerCalls = 0
   const firstTranslator = createPageTranslator({
@@ -747,7 +794,7 @@ test('a provider response survives process loss before its manifest hash mapping
   const restartedCache = createDurableTranslationResponseCache(
     jobId,
     () => unmapped,
-    cacheArtifacts(restartedStore)
+    translationCacheArtifacts(restartedStore)
   )
   const restartedTranslator = createPageTranslator({
     model: 'mock:translation',
@@ -769,6 +816,124 @@ test('a provider response survives process loss before its manifest hash mapping
   assert.deepEqual(recovered.replacements, [{ segment: 0, text: 'Réponse durable' }])
   assert.match(recovered.requestHash, /^[a-f0-9]{64}$/)
   assert.match(recovered.responseHash, /^[a-f0-9]{64}$/)
+})
+
+test('the request-key cache rejects a different canonical response after restart', async () => {
+  const root = await temporaryRoot()
+  const jobId = '23456789-abcd-4abc-8def-23456789abcd'
+  const { manifest, cache } = await prepareCacheJob(root, jobId)
+  const plan = recoveryPlan(manifest.sourceHash, ['page-1'])
+  let providerCalls = 0
+  const original = await translateThroughCache(
+    cache,
+    plan,
+    'Réponse originale',
+    () => providerCalls++
+  )
+
+  const alteredBytes = encodedTranslationResponse('Réponse altérée')
+  await fsp.writeFile(path.join(root, jobId, `${original.requestHash}.response.json`), alteredBytes)
+
+  const restartedStore = createTranslationJobStore(root, () => new Date('2026-07-30T09:06:00Z'))
+  const recovered = await translateThroughCache(
+    durableTranslationCache(restartedStore, manifest),
+    plan,
+    'Réponse rappelée',
+    () => providerCalls++
+  )
+
+  assert.equal(providerCalls, 2)
+  assert.deepEqual(recovered.replacements, [{ segment: 0, text: 'Réponse rappelée' }])
+  assert.notEqual(recovered.responseHash, await sha256(alteredBytes))
+})
+
+test('the request-key cache rejects canonical payload bytes that miss the indexed response hash', async () => {
+  const root = await temporaryRoot()
+  const jobId = '3456789a-bcde-4abc-8def-3456789abcde'
+  const { manifest, cache } = await prepareCacheJob(root, jobId)
+  const requestHash = 'b'.repeat(64)
+  const responseBytes = encodedTranslationResponse('Réponse originale')
+  const responseHash = await sha256(responseBytes)
+  await cache.write(requestHash, responseHash, responseBytes)
+
+  const alteredBytes = encodedTranslationResponse('Réponse altérée')
+  await fsp.writeFile(path.join(root, jobId, `${responseHash}.response.json`), alteredBytes)
+
+  const restartedStore = createTranslationJobStore(root, () => new Date('2026-07-30T09:06:00Z'))
+  const restartedCache = durableTranslationCache(restartedStore, manifest)
+  assert.equal(await restartedCache.read(requestHash), null)
+})
+
+test('the request-key index binds cached responses to both their job and request hash', async () => {
+  const root = await temporaryRoot()
+  const sourceJobId = '456789ab-cdef-4abc-8def-456789abcdef'
+  const targetJobId = '56789abc-def0-4abc-8def-56789abcdef0'
+  const source = await prepareCacheJob(root, sourceJobId)
+  const target = await prepareCacheJob(root, targetJobId)
+
+  const requestHash = 'b'.repeat(64)
+  const responseBytes = encodedTranslationResponse('Réponse source')
+  const responseHash = await sha256(responseBytes)
+  await source.cache.write(requestHash, responseHash, responseBytes)
+
+  for (const hash of [requestHash, responseHash]) {
+    await fsp.copyFile(
+      path.join(root, sourceJobId, `${hash}.response.json`),
+      path.join(root, targetJobId, `${hash}.response.json`)
+    )
+  }
+  assert.equal(await target.cache.read(requestHash), null)
+
+  const foreignIndex = JSON.parse(
+    await fsp.readFile(path.join(root, targetJobId, `${requestHash}.response.json`), 'utf8')
+  )
+  await fsp.writeFile(
+    path.join(root, targetJobId, `${requestHash}.response.json`),
+    canonicalizeJson({
+      ...foreignIndex,
+      jobId: targetJobId,
+      requestHash: 'f'.repeat(64)
+    })
+  )
+  assert.equal(await target.cache.read(requestHash), null)
+})
+
+test('the request-key cache reads legacy response-hash artifacts from a mapped manifest', async () => {
+  const root = await temporaryRoot()
+  const jobId = '6789abcd-ef01-4abc-8def-6789abcdef01'
+  const store = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  const incoming = cacheManifest(jobId)
+  const running = {
+    ...incoming,
+    state: 'running',
+    pages: incoming.pages.map((page, sourcePageIndex) => ({
+      ...page,
+      sourceHash: 'b'.repeat(64),
+      sourcePageIndex
+    }))
+  }
+  const requestHash = 'c'.repeat(64)
+  const responseBytes = encodedTranslationResponse('Réponse ancienne')
+  const responseHash = await sha256(responseBytes)
+  const translated = {
+    ...running,
+    pages: running.pages.map((page) => ({
+      ...page,
+      requestHash,
+      responseHash,
+      state: 'translated'
+    }))
+  }
+  await store.writeManifest(incoming)
+  await store.writeManifest(running)
+  await store.writeArtifact(jobId, responseHash, responseBytes, 'response.json')
+  await store.writeManifest(translated)
+
+  const cache = durableTranslationCache(store, translated)
+  const recovered = await cache.read(requestHash)
+  assert.equal(recovered?.requestHash, requestHash)
+  assert.equal(recovered?.responseHash, responseHash)
+  assert.deepEqual(recovered?.bytes, responseBytes)
 })
 
 test(
