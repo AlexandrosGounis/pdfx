@@ -483,6 +483,18 @@ export interface TranslationCancellationCoordination {
   current: Promise<TranslationJobManifest | null> | null
 }
 
+export function waitForActiveTranslationCancellation(
+  coordination: TranslationCancellationCoordination
+): Promise<void> | null {
+  const active = coordination.current
+  return active
+    ? active.then(
+        () => undefined,
+        () => undefined
+      )
+    : null
+}
+
 export function cancelLatestTranslationJob(
   coordination: TranslationCancellationCoordination,
   {
@@ -1118,9 +1130,9 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
   }, [runOperation])
 
   const cancel = useCallback(async (): Promise<void> => {
-    const inFlight = cancellationRef.current.current
-    if (inFlight) {
-      await inFlight
+    const repeated = waitForActiveTranslationCancellation(cancellationRef.current)
+    if (repeated) {
+      await repeated
       return
     }
     const current = manifestRef.current

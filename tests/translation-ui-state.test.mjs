@@ -25,6 +25,7 @@ let translationJobControls
 let translationPageProvenance
 let translationPageRows
 let validatedResponseCacheEntry
+let waitForActiveTranslationCancellation
 
 const originalDocument = globalThis.document
 const originalDOMMatrix = globalThis.DOMMatrix
@@ -65,7 +66,8 @@ before(async () => {
     translationJobControls,
     translationPageProvenance,
     translationPageRows,
-    validatedResponseCacheEntry
+    validatedResponseCacheEntry,
+    waitForActiveTranslationCancellation
   } = await server.ssrLoadModule('/src/renderer/src/app/useTranslationJob.ts'))
 })
 
@@ -534,6 +536,52 @@ test('cancel accepts an already applied durable manifest without rewriting it', 
     assert.equal((await store.readManifest(ready.jobId)).state, 'applied')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a repeated cancel contains single-flight read and persist failures while allowing retry', async () => {
+  for (const failingStep of ['read', 'persist']) {
+    const active = manifest()
+    const coordination = { current: null }
+    let reads = 0
+    let persists = 0
+    const options = {
+      epoch: 4,
+      currentEpoch: () => 4,
+      jobId: active.jobId,
+      pendingOperation: Promise.resolve(),
+      readPersisted: async () => {
+        reads += 1
+        if (failingStep === 'read') throw new Error('durable read failed')
+        return active
+      },
+      persist: async () => {
+        persists += 1
+        if (failingStep === 'persist') throw new Error('durable persist failed')
+      }
+    }
+
+    const firstCancel = cancelLatestTranslationJob(coordination, options)
+    const repeatedCancel = waitForActiveTranslationCancellation(coordination)
+    const firstError = firstCancel.then(
+      () => null,
+      (cause) => cause
+    )
+
+    assert.ok(repeatedCancel)
+    await assert.doesNotReject(repeatedCancel)
+    assert.match((await firstError).message, new RegExp(`durable ${failingStep} failed`))
+    assert.equal(reads, 1)
+    assert.equal(persists, failingStep === 'persist' ? 1 : 0)
+    assert.equal(coordination.current, null)
+
+    const retry = await cancelLatestTranslationJob(coordination, {
+      ...options,
+      readPersisted: async () => active,
+      persist: async () => {}
+    })
+    assert.equal(retry.state, 'cancelled')
+    assert.equal(coordination.current, null)
   }
 })
 
