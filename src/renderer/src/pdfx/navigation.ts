@@ -7,6 +7,7 @@ import {
   PDFName,
   PDFNull,
   PDFNumber,
+  PDFRawStream,
   PDFRef,
   PDFString
 } from 'pdf-lib'
@@ -36,12 +37,26 @@ export interface DestinationProvenance extends PageProvenance {
 }
 
 export interface SemanticDestination {
+  sourceHash: string
   pageIndex: number
   tail: DestinationTailValue[]
 }
 
+export interface SemanticDestinationOptions {
+  currentPage: PageProvenance
+  trustProvenance: boolean
+}
+
 interface ResolvedDestination extends DestinationProvenance {
   destinationName: string | null
+}
+
+type NamedDestinationRegistry = 'legacy' | 'nametree'
+
+interface NamedDestinationDefinition {
+  destinationName: string
+  registry: NamedDestinationRegistry
+  value: PDFObject
 }
 
 const textValue = (context: PDFContext, value: PDFObject | undefined): string | null => {
@@ -53,10 +68,7 @@ const textValue = (context: PDFContext, value: PDFObject | undefined): string | 
   return null
 }
 
-function provenanceDict(
-  context: PDFContext,
-  value: PDFObject | undefined
-): PDFDict | undefined {
+function provenanceDict(context: PDFContext, value: PDFObject | undefined): PDFDict | undefined {
   return asDict(context, value)
 }
 
@@ -76,10 +88,7 @@ function readPageIndex(context: PDFContext, dict: PDFDict): number {
   return pageIndex
 }
 
-export function readPageProvenance(
-  context: PDFContext,
-  page: PDFPage
-): PageProvenance | null {
+export function readPageProvenance(context: PDFContext, page: PDFPage): PageProvenance | null {
   const dict = provenanceDict(context, page.node.get(PAGE_PROVENANCE))
   return dict
     ? {
@@ -185,12 +194,18 @@ function pageByRef(doc: PDFDocument): Map<string, number> {
   return new Map(doc.getPages().map((page, index) => [page.ref.toString(), index]))
 }
 
-function namedDestinationEntries(doc: PDFDocument): Map<string, PDFObject> {
+function namedDestinationDefinitions(doc: PDFDocument): NamedDestinationDefinition[] {
   const context = doc.context
-  const entries = new Map<string, PDFObject>()
+  const entries: NamedDestinationDefinition[] = []
   const legacy = asDict(context, doc.catalog.get(name('Dests')))
   if (legacy) {
-    for (const [key, value] of legacy.entries()) entries.set(key.decodeText(), value)
+    for (const [key, value] of legacy.entries()) {
+      entries.push({
+        destinationName: key.decodeText(),
+        registry: 'legacy',
+        value
+      })
+    }
   }
 
   const names = asDict(context, doc.catalog.get(name('Names')))
@@ -206,7 +221,13 @@ function namedDestinationEntries(doc: PDFDocument): Map<string, PDFObject> {
     if (values) {
       for (let index = 0; index + 1 < values.size(); index += 2) {
         const key = textValue(context, values.get(index))
-        if (key !== null) entries.set(key, values.get(index + 1))
+        if (key !== null) {
+          entries.push({
+            destinationName: key,
+            registry: 'nametree',
+            value: values.get(index + 1)
+          })
+        }
       }
     }
     const kids = asArray(context, node.get(name('Kids')))
@@ -215,6 +236,18 @@ function namedDestinationEntries(doc: PDFDocument): Map<string, PDFObject> {
       const child = asDict(context, kids.get(index))
       if (child) pending.push(child)
     }
+  }
+  return entries
+}
+
+function namedDestinationEntries(doc: PDFDocument): Map<string, PDFObject> {
+  const entries = new Map<string, PDFObject>()
+  for (const definition of namedDestinationDefinitions(doc)) {
+    const previous = entries.get(definition.destinationName)
+    if (previous && previous.toString() !== definition.value.toString()) {
+      throw new Error(`Named destination ${definition.destinationName} has conflicting definitions`)
+    }
+    entries.set(definition.destinationName, definition.value)
   }
   return entries
 }
@@ -264,15 +297,13 @@ function resolveDestination(
   if (targetPageIndex === undefined) {
     const copied = resolve(doc.context, target)
     const current =
-      doc
-        .getPages()
-        .find((page) => {
-          const provenance = readPageProvenance(doc.context, page)
-          return (
-            provenance?.sourceHash === currentPage.sourceHash &&
-            provenance.pageIndex === currentPage.pageIndex
-          )
-        })?.node ?? doc.getPage(currentPage.pageIndex).node
+      doc.getPages().find((page) => {
+        const provenance = readPageProvenance(doc.context, page)
+        return (
+          provenance?.sourceHash === currentPage.sourceHash &&
+          provenance.pageIndex === currentPage.pageIndex
+        )
+      })?.node ?? doc.getPage(currentPage.pageIndex).node
     if (
       copied instanceof PDFDict &&
       asName(doc.context, copied.get(name('Type'))) === 'Page' &&
@@ -307,10 +338,12 @@ function destinationForContainer(
   key: PDFName,
   currentPage: PageProvenance,
   pages: Map<string, number>,
-  named: Map<string, PDFObject>
+  named: Map<string, PDFObject>,
+  trustProvenance: boolean
 ): ResolvedDestination | null {
-  const inherited = readDestinationProvenance(doc.context, container)
-  if (inherited) return { ...inherited, destinationName: textValue(doc.context, container.get(key)) }
+  const inherited = trustProvenance ? readDestinationProvenance(doc.context, container) : null
+  if (inherited)
+    return { ...inherited, destinationName: textValue(doc.context, container.get(key)) }
   return resolveDestination(doc, container.get(key), currentPage, pages, named)
 }
 
@@ -318,41 +351,37 @@ export function semanticDestination(
   doc: PDFDocument,
   container: PDFDict,
   key: PDFName,
-  currentPageIndex: number
+  currentPageIndex: number,
+  options: SemanticDestinationOptions
 ): SemanticDestination | null {
-  const currentPage =
-    readPageProvenance(doc.context, doc.getPage(currentPageIndex)) ??
-    ({
-      sourceHash: '0'.repeat(64),
-      pageIndex: currentPageIndex
-    } satisfies PageProvenance)
+  const currentPage = options.currentPage
   const pages = pageByRef(doc)
   const named = namedDestinationEntries(doc)
-  const provenance = readDestinationProvenance(doc.context, container)
+  const provenance = options.trustProvenance
+    ? readDestinationProvenance(doc.context, container)
+    : null
   if (provenance) {
+    let actual: ResolvedDestination | null
     try {
-      const actual = resolveDestination(
-        doc,
-        container.get(key),
-        currentPage,
-        pages,
-        named
-      )
-      if (actual) {
-        const actualPageIndex =
-          actual.pageIndex === currentPageIndex ? currentPage.pageIndex : actual.pageIndex
-        if (
-          actualPageIndex !== provenance.pageIndex ||
-          JSON.stringify(actual.tail) !== JSON.stringify(provenance.tail)
-        ) {
-          throw new Error('Candidate destination differs from its preserved provenance')
-        }
-      }
+      actual = resolveDestination(doc, container.get(key), currentPage, pages, named)
     } catch (error) {
       if (provenance.pageIndex === currentPage.pageIndex) throw error
       // A one-page candidate cannot resolve a genuine cross-page target until document export.
+      actual = null
+    }
+    if (actual) {
+      const actualPageIndex =
+        actual.pageIndex === currentPageIndex ? currentPage.pageIndex : actual.pageIndex
+      if (
+        actual.sourceHash !== provenance.sourceHash ||
+        actualPageIndex !== provenance.pageIndex ||
+        JSON.stringify(actual.tail) !== JSON.stringify(provenance.tail)
+      ) {
+        throw new Error('Candidate destination differs from its preserved provenance')
+      }
     }
     return {
+      sourceHash: provenance.sourceHash,
       pageIndex: provenance.pageIndex,
       tail: provenance.tail
     }
@@ -360,6 +389,7 @@ export function semanticDestination(
   const destination = resolveDestination(doc, container.get(key), currentPage, pages, named)
   return destination
     ? {
+        sourceHash: destination.sourceHash,
         pageIndex: destination.pageIndex,
         tail: destination.tail
       }
@@ -374,13 +404,14 @@ function pairedActions(
   currentPage: PageProvenance,
   pages: Map<string, number>,
   named: Map<string, PDFObject>,
-  selfNames: Map<string, DestinationProvenance>,
+  trustSourceProvenance: boolean,
   seen: Set<PDFDict>
 ): void {
   const sourceAction = asDict(sourceDoc.context, sourceValue)
   const candidateAction = asDict(candidateDoc.context, candidateValue)
   if (!sourceAction || !candidateAction || seen.has(sourceAction)) return
   seen.add(sourceAction)
+  candidateAction.delete(DESTINATION_PROVENANCE)
   if (asName(sourceDoc.context, sourceAction.get(name('S'))) === 'GoTo') {
     const destination = destinationForContainer(
       sourceDoc,
@@ -388,13 +419,11 @@ function pairedActions(
       name('D'),
       currentPage,
       pages,
-      named
+      named,
+      trustSourceProvenance
     )
     if (destination) {
       setDestinationProvenance(candidateDoc.context, candidateAction, destination)
-      if (destination.destinationName && destination.pageIndex === currentPage.pageIndex) {
-        selfNames.set(destination.destinationName, destination)
-      }
     }
   }
 
@@ -411,7 +440,7 @@ function pairedActions(
         currentPage,
         pages,
         named,
-        selfNames,
+        trustSourceProvenance,
         seen
       )
     }
@@ -424,7 +453,7 @@ function pairedActions(
       currentPage,
       pages,
       named,
-      selfNames,
+      trustSourceProvenance,
       seen
     )
   }
@@ -438,7 +467,7 @@ function pairedAdditionalActions(
   currentPage: PageProvenance,
   pages: Map<string, number>,
   named: Map<string, PDFObject>,
-  selfNames: Map<string, DestinationProvenance>,
+  trustSourceProvenance: boolean,
   seen: Set<PDFDict>
 ): void {
   const source = asDict(sourceDoc.context, sourceValue)
@@ -453,75 +482,148 @@ function pairedAdditionalActions(
       currentPage,
       pages,
       named,
-      selfNames,
+      trustSourceProvenance,
       seen
     )
   }
 }
 
-function registerSelfNamedDestinations(
+interface NamedDestinationRegistration {
+  destinationName: string
+  registry: NamedDestinationRegistry
+  provenance: DestinationProvenance
+}
+
+function destinationArrayForPage(
   doc: PDFDocument,
   page: PDFPage,
-  destinations: Map<string, DestinationProvenance>
+  provenance: DestinationProvenance
+): PDFArray {
+  return doc.context.obj([
+    page.ref,
+    ...provenance.tail.map((value) => decodeTailValue(doc.context, value))
+  ])
+}
+
+function assertCompatibleNamedDestination(
+  destinationName: string,
+  previous: PDFObject | undefined,
+  next: PDFObject
 ): void {
-  if (destinations.size === 0) return
-  const values: PDFObject[] = []
-  for (const [destinationName, destination] of [...destinations].sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0
-  )) {
-    values.push(PDFHexString.fromText(destinationName))
-    values.push(
-      doc.context.obj([
-        page.ref,
-        ...destination.tail.map((value) => decodeTailValue(doc.context, value))
-      ])
-    )
+  if (previous && previous.toString() !== next.toString()) {
+    throw new Error(`Named destination ${destinationName} has conflicting exported targets`)
   }
-  doc.catalog.set(
-    name('Names'),
-    doc.context.obj({
-      Dests: doc.context.obj({
+}
+
+function registerNamedDestinations(
+  doc: PDFDocument,
+  page: PDFPage,
+  registrations: NamedDestinationRegistration[]
+): void {
+  if (registrations.length === 0) return
+  const legacy = asDict(doc.context, doc.catalog.get(name('Dests'))) ?? doc.context.obj({})
+  const nameTree = new Map<string, PDFObject>()
+  for (const definition of namedDestinationDefinitions(doc)) {
+    if (definition.registry === 'nametree') {
+      nameTree.set(definition.destinationName, definition.value)
+    }
+  }
+
+  for (const registration of registrations) {
+    const destination = destinationArrayForPage(doc, page, registration.provenance)
+    if (registration.registry === 'legacy') {
+      const key = name(registration.destinationName)
+      assertCompatibleNamedDestination(registration.destinationName, legacy.get(key), destination)
+      legacy.set(key, destination)
+    } else {
+      assertCompatibleNamedDestination(
+        registration.destinationName,
+        nameTree.get(registration.destinationName),
+        destination
+      )
+      nameTree.set(registration.destinationName, destination)
+    }
+  }
+
+  if (legacy.entries().length > 0) doc.catalog.set(name('Dests'), legacy)
+  if (nameTree.size > 0) {
+    const values: PDFObject[] = []
+    for (const [destinationName, destination] of [...nameTree].sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0
+    )) {
+      values.push(PDFHexString.fromText(destinationName), destination)
+    }
+    const names = asDict(doc.context, doc.catalog.get(name('Names'))) ?? doc.context.obj({})
+    names.set(
+      name('Dests'),
+      doc.context.obj({
         Names: doc.context.obj(values)
       })
-    })
-  )
+    )
+    doc.catalog.set(name('Names'), names)
+  }
 }
 
 export async function preserveCandidateNavigation(input: {
   sourceDoc: PDFDocument
   sourceBytes: Uint8Array
+  sourceHash?: string
   sourcePageIndex: number
+  sourceNavigationTrusted?: boolean
   candidateDoc: PDFDocument
+  candidatePageIndex?: number
 }): Promise<void> {
   const sourcePage = input.sourceDoc.getPage(input.sourcePageIndex)
-  const candidatePage = input.candidateDoc.getPage(0)
-  const currentPage =
-    readPageProvenance(input.sourceDoc.context, sourcePage) ??
-    ({
-      sourceHash: await sha256(input.sourceBytes),
-      pageIndex: input.sourcePageIndex
-    } satisfies PageProvenance)
+  const candidatePage = input.candidateDoc.getPage(input.candidatePageIndex ?? 0)
+  const sourceNavigationTrusted = input.sourceNavigationTrusted === true
+  const currentPage = sourceNavigationTrusted
+    ? readPageProvenance(input.sourceDoc.context, sourcePage)
+    : {
+        sourceHash: input.sourceHash ?? (await sha256(input.sourceBytes)),
+        pageIndex: input.sourcePageIndex
+      }
+  if (!currentPage) {
+    throw new Error('Trusted PDFx navigation page provenance is missing')
+  }
   setPageProvenance(input.candidateDoc.context, candidatePage, currentPage)
 
   const sourceAnnotations = sourcePage.node.Annots()
   const candidateAnnotations = candidatePage.node.Annots()
-  if (!sourceAnnotations && !candidateAnnotations) return
   if (
-    !sourceAnnotations ||
-    !candidateAnnotations ||
-    sourceAnnotations.size() !== candidateAnnotations.size()
+    (sourceAnnotations === undefined) !== (candidateAnnotations === undefined) ||
+    (sourceAnnotations &&
+      candidateAnnotations &&
+      sourceAnnotations.size() !== candidateAnnotations.size())
   ) {
     throw new Error('Candidate annotation structure changed before navigation preservation')
   }
 
   const pages = pageByRef(input.sourceDoc)
   const named = namedDestinationEntries(input.sourceDoc)
-  const selfNames = new Map<string, DestinationProvenance>()
   const seenActions = new Set<PDFDict>()
-  for (let index = 0; index < sourceAnnotations.size(); index++) {
+  for (let index = 0; index < (sourceAnnotations?.size() ?? 0); index++) {
+    if (!sourceAnnotations || !candidateAnnotations) break
     const sourceAnnotation = asDict(input.sourceDoc.context, sourceAnnotations.get(index))
     const candidateAnnotation = asDict(input.candidateDoc.context, candidateAnnotations.get(index))
     if (!sourceAnnotation || !candidateAnnotation) continue
+    candidateAnnotation.delete(DESTINATION_PROVENANCE)
+
+    const sourcePageAssociation = sourceAnnotation.get(name('P'))
+    if (sourcePageAssociation === undefined) {
+      candidateAnnotation.delete(name('P'))
+    } else {
+      const sourcePageRef =
+        sourcePageAssociation instanceof PDFRef
+          ? sourcePageAssociation
+          : input.sourceDoc
+              .getPages()
+              .find((page) => page.node === resolve(input.sourceDoc.context, sourcePageAssociation))
+              ?.ref
+      if (!sourcePageRef || pages.get(sourcePageRef.toString()) !== input.sourcePageIndex) {
+        throw new Error('Annotation page association does not match its source page')
+      }
+      candidateAnnotation.set(name('P'), candidatePage.ref)
+    }
 
     const destination = destinationForContainer(
       input.sourceDoc,
@@ -529,13 +631,11 @@ export async function preserveCandidateNavigation(input: {
       name('Dest'),
       currentPage,
       pages,
-      named
+      named,
+      sourceNavigationTrusted
     )
     if (destination) {
       setDestinationProvenance(input.candidateDoc.context, candidateAnnotation, destination)
-      if (destination.destinationName && destination.pageIndex === currentPage.pageIndex) {
-        selfNames.set(destination.destinationName, destination)
-      }
     }
     pairedActions(
       input.sourceDoc,
@@ -545,7 +645,7 @@ export async function preserveCandidateNavigation(input: {
       currentPage,
       pages,
       named,
-      selfNames,
+      sourceNavigationTrusted,
       seenActions
     )
     pairedAdditionalActions(
@@ -556,11 +656,32 @@ export async function preserveCandidateNavigation(input: {
       currentPage,
       pages,
       named,
-      selfNames,
+      sourceNavigationTrusted,
       seenActions
     )
   }
-  registerSelfNamedDestinations(input.candidateDoc, candidatePage, selfNames)
+
+  const registrations: NamedDestinationRegistration[] = []
+  for (const definition of namedDestinationDefinitions(input.sourceDoc)) {
+    const destination = resolveDestination(
+      input.sourceDoc,
+      definition.value,
+      currentPage,
+      pages,
+      named
+    )
+    if (!destination || destination.pageIndex !== input.sourcePageIndex) continue
+    registrations.push({
+      destinationName: definition.destinationName,
+      registry: definition.registry,
+      provenance: {
+        sourceHash: currentPage.sourceHash,
+        pageIndex: currentPage.pageIndex,
+        tail: destination.tail
+      }
+    })
+  }
+  registerNamedDestinations(input.candidateDoc, candidatePage, registrations)
 }
 
 function provenanceKey(provenance: PageProvenance): string {
@@ -631,6 +752,30 @@ function remapAdditionalActions(
   }
 }
 
+function stripPrivateNavigationMarkers(doc: PDFDocument): void {
+  const seen = new Set<PDFObject>()
+  const visit = (value: PDFObject | undefined): void => {
+    const resolved = resolve(doc.context, value)
+    if (!resolved || seen.has(resolved)) return
+    seen.add(resolved)
+    if (resolved instanceof PDFRawStream) {
+      visit(resolved.dict)
+      return
+    }
+    if (resolved instanceof PDFArray) {
+      for (let index = 0; index < resolved.size(); index++) visit(resolved.get(index))
+      return
+    }
+    if (!(resolved instanceof PDFDict)) return
+    resolved.delete(PAGE_PROVENANCE)
+    resolved.delete(DESTINATION_PROVENANCE)
+    for (const [, nested] of resolved.entries()) visit(nested)
+  }
+
+  visit(doc.catalog)
+  for (const [, value] of doc.context.enumerateIndirectObjects()) visit(value)
+}
+
 export function remapExportNavigation(doc: PDFDocument): void {
   const context = doc.context
   const pages = doc.getPages()
@@ -664,14 +809,7 @@ export function remapExportNavigation(doc: PDFDocument): void {
           )
           annotation.delete(DESTINATION_PROVENANCE)
         }
-        remapAction(
-          context,
-          annotation.get(name('A')),
-          page,
-          currentPage,
-          targets,
-          seenActions
-        )
+        remapAction(context, annotation.get(name('A')), page, currentPage, targets, seenActions)
         remapAdditionalActions(
           context,
           annotation.get(name('AA')),
@@ -684,4 +822,5 @@ export function remapExportNavigation(doc: PDFDocument): void {
     }
     page.node.delete(PAGE_PROVENANCE)
   }
+  stripPrivateNavigationMarkers(doc)
 }

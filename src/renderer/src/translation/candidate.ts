@@ -180,6 +180,7 @@ export async function validatePageCandidate(
       annotationIntegrityMessage({
         sourceBytes: input.entry.source.bytes,
         sourcePageIndex: input.entry.pageIndex,
+        sourceNavigationTrusted: input.entry.source.navigationTrusted,
         candidateBytes: ownedBytes,
         candidatePageIndex: 0
       })

@@ -7,11 +7,7 @@ import { drawElements, hasTextElements } from './elements'
 import { embedElementFonts } from './elements/fonts'
 import type { ElementFonts } from './elements/fonts'
 import { registerAcroForm } from './form-fields'
-import {
-  readPageProvenance,
-  remapExportNavigation,
-  setPageProvenance
-} from './navigation'
+import { preserveCandidateNavigation, remapExportNavigation } from './navigation'
 import type { ExportDocument, ExportPage, PdfxManifest, RasterExportPage } from './format'
 import { sha256 } from '../translation/hash'
 
@@ -57,19 +53,22 @@ async function addExportPage(ctx: BuildContext, page: ExportPage): Promise<void>
     source = await PDFDocument.load(page.bytes, { ignoreEncryption: true })
     ctx.sources.set(page.sourceKey, source)
   }
+  let sourceHash = ctx.sourceHashes.get(page.sourceKey)
+  if (!sourceHash) {
+    sourceHash = sha256(page.bytes)
+    ctx.sourceHashes.set(page.sourceKey, sourceHash)
+  }
   const [copied] = await ctx.output.copyPages(source, [page.pageIndex])
   ctx.output.addPage(copied)
-  if (!readPageProvenance(ctx.output.context, copied)) {
-    let sourceHash = ctx.sourceHashes.get(page.sourceKey)
-    if (!sourceHash) {
-      sourceHash = sha256(page.bytes)
-      ctx.sourceHashes.set(page.sourceKey, sourceHash)
-    }
-    setPageProvenance(ctx.output.context, copied, {
-      sourceHash: await sourceHash,
-      pageIndex: page.pageIndex
-    })
-  }
+  await preserveCandidateNavigation({
+    sourceDoc: source,
+    sourceBytes: page.bytes,
+    sourceHash: await sourceHash,
+    sourcePageIndex: page.pageIndex,
+    sourceNavigationTrusted: page.navigationTrusted,
+    candidateDoc: ctx.output,
+    candidatePageIndex: ctx.output.getPageCount() - 1
+  })
   drawElements(copied, page.elements, fonts)
   drawMarks(copied, page.marks)
 }

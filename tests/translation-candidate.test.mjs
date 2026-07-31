@@ -3,7 +3,16 @@ import fs from 'node:fs'
 import { after, before, test } from 'node:test'
 import { createCanvas, DOMMatrix, ImageData, Path2D } from '@napi-rs/canvas'
 import fontkit from '@pdf-lib/fontkit'
-import { PDFDocument, PDFName, PDFString, degrees } from 'pdf-lib'
+import {
+  PDFArray,
+  PDFDict,
+  PDFDocument,
+  PDFHexString,
+  PDFName,
+  PDFRef,
+  PDFString,
+  degrees
+} from 'pdf-lib'
 import 'pdfjs-dist/legacy/build/pdf.mjs'
 import { createServer } from 'vite'
 import {
@@ -13,6 +22,7 @@ import {
 
 let server
 let buildPdf
+let buildPdfx
 let buildPageCandidate
 let candidateBlobMatchesHash
 let candidateBytesMatchHash
@@ -63,7 +73,7 @@ before(async () => {
     isCandidateEligible,
     validatePageCandidate
   } = await server.ssrLoadModule('/src/renderer/src/translation/candidate.ts'))
-  ;({ buildPdf } = await server.ssrLoadModule('/src/renderer/src/pdfx/build.ts'))
+  ;({ buildPdf, buildPdfx } = await server.ssrLoadModule('/src/renderer/src/pdfx/build.ts'))
   ;({ comparePageArtwork, measureRenderedInkColor } = await server.ssrLoadModule(
     '/src/renderer/src/translation/qa-artwork.ts'
   ))
@@ -130,9 +140,16 @@ function blockingCodes(candidate) {
 }
 
 async function resolvedAnnotationDestination(pdf, annotation) {
-  return typeof annotation.dest === 'string'
-    ? pdf.getDestination(annotation.dest)
-    : annotation.dest
+  return typeof annotation.dest === 'string' ? pdf.getDestination(annotation.dest) : annotation.dest
+}
+
+function sourceExportPages(bytes, pageCount, sourceKey = 'navigation-source') {
+  return Array.from({ length: pageCount }, (_, pageIndex) => ({
+    kind: 'source',
+    bytes,
+    sourceKey,
+    pageIndex
+  }))
 }
 
 test('builds an owned immutable candidate without mutating the visible page source', async () => {
@@ -679,8 +696,7 @@ test('blocks non-Link annotation content and page-association changes', async ()
     const mutations = [
       [
         'Contents',
-        (_doc, annotation) =>
-          annotation.set(PDFName.of('Contents'), PDFString.of('Changed note'))
+        (_doc, annotation) => annotation.set(PDFName.of('Contents'), PDFString.of('Changed note'))
       ],
       ['P', (_doc, annotation) => annotation.delete(PDFName.of('P'))]
     ]
@@ -802,6 +818,321 @@ test('keeps an internal destination eligible for document-level remapping', asyn
   }
 })
 
+test('annotation QA blocks forged lineage and changed raw cross-page destinations', async () => {
+  const fixture = await pageFixture('cross-page-link', 'cross-page-link', 1)
+  const response = responseFor(fixture.segments, () => 'Aller à la destination')
+  try {
+    const candidate = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response
+    })
+    assert.equal(await isCandidateEligible(candidate), true, JSON.stringify(candidate.issues))
+
+    const mutations = [
+      async (doc) => {
+        const annotation = doc.context.lookup(doc.getPage(0).node.Annots().get(0))
+        const provenance = doc.context.lookup(
+          annotation.get(PDFName.of('PDFxDestinationProvenance'))
+        )
+        provenance.set(PDFName.of('SourceHash'), PDFHexString.fromText('f'.repeat(64)))
+      },
+      async (doc) => {
+        const page = doc.getPage(0)
+        const annotation = doc.context.lookup(page.node.Annots().get(0))
+        annotation.set(PDFName.of('Dest'), doc.context.obj([page.ref, PDFName.of('Fit')]))
+      }
+    ]
+
+    for (const mutate of mutations) {
+      const altered = await mutatePdf(candidate.bytes, mutate)
+      const validation = await validatePageCandidate({
+        pageId: fixture.entry.id,
+        entry: fixture.entry,
+        segments: fixture.segments,
+        response,
+        candidateBytes: altered,
+        diagnostics: {
+          minimumScale: 1,
+          fallbackSegments: [],
+          unresolvedSegments: []
+        }
+      })
+      assert.equal(await isCandidateEligible(validation), false)
+      assert.ok(
+        validation.issues.some(
+          (issue) =>
+            issue.severity === 'blocking' &&
+            issue.code === 'page-geometry' &&
+            /annotation/i.test(issue.message)
+        ),
+        JSON.stringify(validation.issues)
+      )
+    }
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
+test('private navigation markers cannot redirect an ordinary inter-page link', async () => {
+  const original = await PDFDocument.load(await buildTranslationFixture('cross-page-link'))
+  original.addPage([420, 180])
+  const forgedSourceHash = 'f'.repeat(64)
+  const pages = original.getPages()
+  for (const [pageIndex, page] of pages.entries()) {
+    page.node.set(
+      PDFName.of('PDFxPageProvenance'),
+      original.context.obj({
+        SourceHash: PDFHexString.fromText(forgedSourceHash),
+        PageIndex: pageIndex
+      })
+    )
+  }
+  const annotation = original.context.lookup(pages[1].node.Annots().get(0))
+  annotation.set(
+    PDFName.of('PDFxDestinationProvenance'),
+    original.context.obj({
+      SourceHash: PDFHexString.fromText(forgedSourceHash),
+      PageIndex: 2,
+      Tail: PDFHexString.fromText(JSON.stringify([{ name: 'Fit' }]))
+    })
+  )
+  const bytes = Uint8Array.from(await original.save())
+
+  const exported = await loadSource(await buildPdf(sourceExportPages(bytes, 3, 'forged-source')))
+  try {
+    const linkPage = await exported.source.pdf.getPage(2)
+    const [exportedAnnotation] = await linkPage.getAnnotations()
+    const destination = await resolvedAnnotationDestination(exported.source.pdf, exportedAnnotation)
+    assert.ok(destination)
+    assert.equal(await exported.source.pdf.getPageIndex(destination[0]), 0)
+  } finally {
+    await exported.source.pdf.destroy()
+  }
+})
+
+test('ordinary PDF and PDFX builds remap inter-page links to exported page refs', async () => {
+  const bytes = Uint8Array.from(await buildTranslationFixture('cross-page-link'))
+  const builders = [
+    ['PDF', (pages) => buildPdf(pages)],
+    ['PDFX', (pages) => buildPdfx([{ name: 'Document', pages }], 'Navigation')]
+  ]
+
+  for (const [label, build] of builders) {
+    const exportedBytes = await build(
+      sourceExportPages(bytes, 2, `ordinary-${label.toLowerCase()}`)
+    )
+    const output = await PDFDocument.load(exportedBytes)
+    const annotation = output.context.lookup(output.getPage(1).node.Annots().get(0))
+    const destination = output.context.lookup(annotation.get(PDFName.of('Dest')))
+    assert.ok(destination instanceof PDFArray, `${label}: destination array`)
+    const target = destination.get(0)
+    assert.ok(target instanceof PDFRef, `${label}: destination page ref`)
+    assert.equal(
+      target.toString(),
+      output.getPage(0).ref.toString(),
+      `${label}: destination must reference the exported page-tree node`
+    )
+
+    const exported = await loadSource(exportedBytes)
+    try {
+      const linkPage = await exported.source.pdf.getPage(2)
+      const [pdfjsAnnotation] = await linkPage.getAnnotations()
+      const pdfjsDestination = await resolvedAnnotationDestination(
+        exported.source.pdf,
+        pdfjsAnnotation
+      )
+      assert.ok(pdfjsDestination, `${label}: destination`)
+      assert.equal(
+        await exported.source.pdf.getPageIndex(pdfjsDestination[0]),
+        0,
+        `${label}: page target`
+      )
+    } finally {
+      await exported.source.pdf.destroy()
+    }
+
+    const serialized = Buffer.from(exportedBytes).toString('latin1')
+    assert.equal(serialized.includes('/PDFxPageProvenance'), false, label)
+    assert.equal(serialized.includes('/PDFxDestinationProvenance'), false, label)
+
+    const reexportedBytes = await buildPdf(
+      sourceExportPages(exportedBytes, 2, `reexported-${label.toLowerCase()}`)
+    )
+    const reexported = await PDFDocument.load(reexportedBytes)
+    const reexportedAnnotation = reexported.context.lookup(
+      reexported.getPage(1).node.Annots().get(0)
+    )
+    const reexportedDestination = reexported.context.lookup(
+      reexportedAnnotation.get(PDFName.of('Dest'))
+    )
+    assert.ok(reexportedDestination instanceof PDFArray, `${label}: re-export destination`)
+    assert.equal(
+      reexportedDestination.get(0).toString(),
+      reexported.getPage(0).ref.toString(),
+      `${label}: re-export target`
+    )
+  }
+})
+
+test('final documents preserve legacy and NameTree named-destination registries', async () => {
+  const cases = [
+    ['named-cross-page-link-legacy', 'LegacyDestination', 'UnreferencedLegacy', 'legacy'],
+    ['named-cross-page-link-nametree', 'TreeDestination', 'UnreferencedTree', 'nametree']
+  ]
+
+  for (const [fixtureName, destinationName, unreferencedName, registry] of cases) {
+    const source = await PDFDocument.load(await buildTranslationFixture(fixtureName))
+    const unreferencedDestination = source.context.obj([source.getPage(0).ref, PDFName.of('Fit')])
+    if (registry === 'legacy') {
+      const destinations = source.context.lookup(source.catalog.get(PDFName.of('Dests')))
+      destinations.set(PDFName.of(unreferencedName), unreferencedDestination)
+    } else {
+      const names = source.context.lookup(source.catalog.get(PDFName.of('Names')))
+      const destinations = source.context.lookup(names.get(PDFName.of('Dests')))
+      const values = source.context.lookup(destinations.get(PDFName.of('Names')))
+      values.push(PDFString.of(unreferencedName))
+      values.push(unreferencedDestination)
+    }
+    const bytes = Uint8Array.from(await source.save())
+    const exportedBytes = await buildPdf(sourceExportPages(bytes, 2, fixtureName))
+    const exported = await loadSource(exportedBytes)
+    try {
+      const destination = await exported.source.pdf.getDestination(destinationName)
+      assert.ok(destination, `${fixtureName}: named destination`)
+      assert.equal(await exported.source.pdf.getPageIndex(destination[0]), 0, fixtureName)
+      const unreferenced = await exported.source.pdf.getDestination(unreferencedName)
+      assert.ok(unreferenced, `${fixtureName}: unreferenced named destination`)
+      assert.equal(await exported.source.pdf.getPageIndex(unreferenced[0]), 0, fixtureName)
+    } finally {
+      await exported.source.pdf.destroy()
+    }
+
+    const output = await PDFDocument.load(exportedBytes)
+    if (registry === 'legacy') {
+      assert.ok(
+        output.context.lookup(output.catalog.get(PDFName.of('Dests'))) instanceof PDFDict,
+        `${fixtureName}: legacy Dests`
+      )
+    } else {
+      const names = output.context.lookup(output.catalog.get(PDFName.of('Names')))
+      assert.ok(names instanceof PDFDict, `${fixtureName}: Names`)
+      assert.ok(
+        output.context.lookup(names.get(PDFName.of('Dests'))) instanceof PDFDict,
+        `${fixtureName}: Names/Dests`
+      )
+    }
+
+    const pdfxBytes = await buildPdfx(
+      [{ name: 'Navigation', pages: sourceExportPages(bytes, 2, `${fixtureName}-pdfx`) }],
+      fixtureName
+    )
+    const pdfx = await PDFDocument.load(pdfxBytes)
+    const names = pdfx.context.lookup(pdfx.catalog.get(PDFName.of('Names')))
+    assert.ok(names instanceof PDFDict, `${fixtureName}: PDFX Names`)
+    if (registry === 'legacy') {
+      assert.ok(
+        pdfx.context.lookup(pdfx.catalog.get(PDFName.of('Dests'))) instanceof PDFDict,
+        `${fixtureName}: PDFX legacy destinations`
+      )
+    } else {
+      assert.ok(
+        pdfx.context.lookup(names.get(PDFName.of('Dests'))) instanceof PDFDict,
+        `${fixtureName}: PDFX named destinations`
+      )
+    }
+    assert.ok(
+      pdfx.context.lookup(names.get(PDFName.of('EmbeddedFiles'))) instanceof PDFDict,
+      `${fixtureName}: PDFX manifest attachment`
+    )
+  }
+})
+
+test('conflicting named destinations fail closed during document assembly', async () => {
+  const sources = []
+  for (let index = 0; index < 2; index++) {
+    const doc = await PDFDocument.create()
+    const page = doc.addPage([120 + index, 120])
+    doc.catalog.set(
+      PDFName.of('Dests'),
+      doc.context.obj({
+        SharedDestination: doc.context.obj([page.ref, PDFName.of('Fit')])
+      })
+    )
+    sources.push(Uint8Array.from(await doc.save()))
+  }
+
+  await assert.rejects(
+    buildPdf(
+      sources.map((bytes, index) => ({
+        kind: 'source',
+        bytes,
+        sourceKey: `conflicting-destination-${index}`,
+        pageIndex: 0
+      }))
+    ),
+    /named destination.*conflicting/i
+  )
+})
+
+test('annotation QA rejects a detached fake Page even when it lists the current annotation', async () => {
+  const fixture = await pageFixture('text-annotation')
+  const response = responseFor(fixture.segments)
+  try {
+    const preserved = await buildPageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response
+    })
+    const preservedDocument = await PDFDocument.load(preserved.bytes)
+    const preservedPage = preservedDocument.getPage(0)
+    const preservedAnnotation = preservedDocument.context.lookup(preservedPage.node.Annots().get(0))
+    const preservedAssociation = preservedAnnotation.get(PDFName.of('P'))
+    assert.ok(preservedAssociation instanceof PDFRef)
+    assert.equal(preservedAssociation.toString(), preservedPage.ref.toString())
+
+    const forged = await mutatePdf(preserved.bytes, (doc) => {
+      const annotationRef = doc.getPage(0).node.Annots().get(0)
+      const annotation = doc.context.lookup(annotationRef)
+      const fakePage = doc.context.register(
+        doc.context.obj({
+          Type: 'Page',
+          MediaBox: [0, 0, 1, 1],
+          Annots: [annotationRef]
+        })
+      )
+      annotation.set(PDFName.of('P'), fakePage)
+    })
+
+    const candidate = await validatePageCandidate({
+      pageId: fixture.entry.id,
+      entry: fixture.entry,
+      segments: fixture.segments,
+      response,
+      candidateBytes: forged,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+    assert.ok(
+      candidate.issues.some(
+        (issue) =>
+          issue.severity === 'blocking' &&
+          issue.code === 'page-geometry' &&
+          /annotation/i.test(issue.message)
+      ),
+      JSON.stringify(candidate.issues)
+    )
+    assert.equal(await isCandidateEligible(candidate), false)
+  } finally {
+    await disposeFixture(fixture)
+  }
+})
+
 test('remaps direct and named inter-page destinations in the final multi-page PDF', async () => {
   for (const fixtureName of [
     'cross-page-link',
@@ -834,7 +1165,8 @@ test('remaps direct and named inter-page destinations in the final multi-page PD
           kind: 'source',
           bytes: candidate.bytes,
           sourceKey: candidate.hash,
-          pageIndex: 0
+          pageIndex: 0,
+          navigationTrusted: true
         }))
       )
       const exported = await loadSource(exportedBytes)
@@ -854,6 +1186,71 @@ test('remaps direct and named inter-page destinations in the final multi-page PD
     } finally {
       await source.pdf.destroy()
     }
+  }
+})
+
+test('a trusted translated source preserves navigation through a second translation pass', async () => {
+  const originalBytes = Uint8Array.from(await buildTranslationFixture('cross-page-link'))
+  const original = await loadSource(originalBytes)
+  const originalEntries = pagesFromSource(original.source, original.sizes, [0, 1])
+  const firstPass = []
+  const trustedSources = []
+  try {
+    for (const entry of originalEntries) {
+      const segments = await extractPageSegments(entry)
+      firstPass.push(
+        await buildPageCandidate({
+          pageId: entry.id,
+          entry,
+          segments,
+          response: responseFor(segments)
+        })
+      )
+    }
+    for (const candidate of firstPass) {
+      const trusted = await loadSource(candidate.bytes, { navigationTrusted: true })
+      trustedSources.push(trusted.source)
+    }
+
+    const secondPass = []
+    for (const trusted of trustedSources) {
+      const [entry] = pagesFromSource(trusted, [{ width: 420, height: 180 }], [0])
+      const segments = await extractPageSegments(entry)
+      const candidate = await buildPageCandidate({
+        pageId: entry.id,
+        entry,
+        segments,
+        response: responseFor(segments)
+      })
+      assert.equal(await isCandidateEligible(candidate), true, JSON.stringify(candidate.issues))
+      secondPass.push(candidate)
+    }
+
+    const exportedBytes = await buildPdf(
+      secondPass.map((candidate) => ({
+        kind: 'source',
+        bytes: candidate.bytes,
+        sourceKey: candidate.hash,
+        pageIndex: 0,
+        navigationTrusted: true
+      }))
+    )
+    const exported = await loadSource(exportedBytes)
+    try {
+      const linkPage = await exported.source.pdf.getPage(2)
+      const [annotation] = await linkPage.getAnnotations()
+      const destination = await resolvedAnnotationDestination(exported.source.pdf, annotation)
+      assert.ok(destination)
+      assert.equal(await exported.source.pdf.getPageIndex(destination[0]), 0)
+    } finally {
+      await exported.source.pdf.destroy()
+    }
+    const serialized = Buffer.from(exportedBytes).toString('latin1')
+    assert.equal(serialized.includes('/PDFxPageProvenance'), false)
+    assert.equal(serialized.includes('/PDFxDestinationProvenance'), false)
+  } finally {
+    await original.source.pdf.destroy()
+    await Promise.all(trustedSources.map((source) => source.pdf.destroy()))
   }
 })
 
@@ -878,19 +1275,13 @@ test('fails closed when an exported destination target is absent or ambiguous', 
       kind: 'source',
       bytes: candidate.bytes,
       sourceKey: candidate.hash,
-      pageIndex: 0
+      pageIndex: 0,
+      navigationTrusted: true
     })
 
+    await assert.rejects(buildPdf([exportPage(candidates[1])]), /destination target.*missing/i)
     await assert.rejects(
-      buildPdf([exportPage(candidates[1])]),
-      /destination target.*missing/i
-    )
-    await assert.rejects(
-      buildPdf([
-        exportPage(candidates[0]),
-        exportPage(candidates[0]),
-        exportPage(candidates[1])
-      ]),
+      buildPdf([exportPage(candidates[0]), exportPage(candidates[0]), exportPage(candidates[1])]),
       /destination target.*ambiguous/i
     )
   } finally {
@@ -1304,7 +1695,11 @@ test('raster shadow warns for removed Form artwork and stays quiet for corrected
       brokenCandidate.issues.find((issue) => issue.code === 'possible-artwork-drift').severity,
       'warning'
     )
-    assert.equal(await isCandidateEligible(brokenCandidate), true)
+    assert.equal(
+      await isCandidateEligible(brokenCandidate),
+      true,
+      JSON.stringify(brokenCandidate.issues)
+    )
     await correctedSource.source.pdf.destroy()
   } finally {
     await source.pdf.destroy()

@@ -501,6 +501,7 @@ export async function rewritePageSegmentsDetailed(
     sourceDoc,
     sourceBytes: entry.source.bytes,
     sourcePageIndex: entry.pageIndex,
+    sourceNavigationTrusted: entry.source.navigationTrusted,
     candidateDoc: doc
   })
 

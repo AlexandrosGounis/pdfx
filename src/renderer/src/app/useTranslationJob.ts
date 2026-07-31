@@ -1245,7 +1245,7 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
           let ownershipTransferred = false
           try {
             for (const candidate of candidates) {
-              loaded.push(await loadSource(candidate.bytes))
+              loaded.push(await loadSource(candidate.bytes, { navigationTrusted: true }))
             }
             const replacements = candidates.map((candidate, index) => {
               const runtimePageId = runtimePageIds[candidate.pageId]

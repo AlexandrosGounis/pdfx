@@ -28,6 +28,7 @@ export interface SourceExportPage {
   bytes: Uint8Array
   sourceKey: string
   pageIndex: number
+  navigationTrusted?: boolean
   marks?: Mark[]
   elements?: PageElement[]
 }

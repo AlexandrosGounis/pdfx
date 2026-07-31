@@ -4,6 +4,7 @@ export interface PdfSource {
   id: string
   bytes: Uint8Array
   pdf: PDFDocumentProxy
+  navigationTrusted?: boolean
 }
 
 export interface PageEntry {

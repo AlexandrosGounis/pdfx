@@ -24,7 +24,10 @@ const WASM_URL = import.meta.env.VITE_PDFX_WEB
 
 const STANDARD_FONT_URL = `${WASM_URL}standard_fonts/`
 
-export async function loadSource(bytes: Uint8Array): Promise<LoadedSource> {
+export async function loadSource(
+  bytes: Uint8Array,
+  options: { navigationTrusted?: boolean } = {}
+): Promise<LoadedSource> {
   const pdf = await getDocument({
     data: bytes.slice(),
     wasmUrl: WASM_URL,
@@ -33,7 +36,12 @@ export async function loadSource(bytes: Uint8Array): Promise<LoadedSource> {
   if (pdf.numPages > MAX_PAGES) {
     throw new Error(`PDF declares ${pdf.numPages} pages; refusing to load more than ${MAX_PAGES}`)
   }
-  const source: PdfSource = { id: crypto.randomUUID(), bytes, pdf }
+  const source: PdfSource = {
+    id: crypto.randomUUID(),
+    bytes,
+    pdf,
+    navigationTrusted: options.navigationTrusted === true
+  }
   const sizes: PageSize[] = []
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i)
@@ -76,6 +84,7 @@ export const toExportPage = (
   sourceKey: filledBytes ? `${page.source.id}:filled` : page.source.id,
   bytes: filledBytes ?? page.source.bytes,
   pageIndex: page.pageIndex,
+  navigationTrusted: page.source.navigationTrusted,
   marks
 })
 

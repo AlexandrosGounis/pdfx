@@ -205,5 +205,12 @@ async function attempt(
   const stream = context.flateStream(result.content)
   page.node.set(PDFName.of('Contents'), context.register(stream))
   const bytes = await temp.save()
-  return { kind: 'source', bytes, sourceKey: `redacted:${entry.id}`, pageIndex: 0, marks }
+  return {
+    kind: 'source',
+    bytes,
+    sourceKey: `redacted:${entry.id}`,
+    pageIndex: 0,
+    navigationTrusted: entry.source.navigationTrusted,
+    marks
+  }
 }

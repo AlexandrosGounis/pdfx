@@ -72,6 +72,14 @@ the headless translation regression corpus before they become blocking.
   hash-attested page provenance through one-page candidates, remap cross-page targets only after
   the final document is assembled, remove private provenance keys, and block missing or ambiguous
   targets.
+- Never trust private navigation keys merely because they occur in imported PDF bytes. Recompute
+  ordinary navigation from the real page tree; only sources loaded from a hash-validated internal
+  candidate may carry the runtime navigation capability, and every final document must strip it.
+- Preserve every legacy and NameTree destination whose target page is exported, including names
+  not referenced by a page annotation. Merge destination trees with other catalog name branches
+  and block contradictory definitions instead of choosing one silently.
+- Normalize an annotation `/P` association to the copied page-tree node. A detached dictionary
+  that only resembles a page must never compare equal to the actual containing page.
 - Preserve active form values when Apply replaces a shared multi-page source with one candidate
   source per page. Keep both original and candidate source keys so Apply, Undo, and Redo all fill
   and invalidate export provenance consistently.
