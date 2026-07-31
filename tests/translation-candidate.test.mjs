@@ -222,7 +222,14 @@ test('freezes candidate metadata and returns a fresh byte clone on every read', 
   }
 })
 
-test('keeps the legacy rewrite wrapper byte-for-byte compatible with detailed output', async () => {
+test('keeps the legacy rewrite wrapper byte-for-byte compatible with detailed output', async (t) => {
+  // pdf-lib timestamps each independent generation to the second. Keep the clock identical so
+  // this strict byte comparison measures wrapper compatibility instead of a second rollover.
+  t.mock.timers.enable({
+    apis: ['Date'],
+    now: new Date('2026-07-31T12:00:00Z')
+  })
+
   const fixture = await pageFixture('accent-fallback')
   try {
     const replacements = fixture.segments.map((segment) => ({
@@ -243,6 +250,7 @@ test('keeps the legacy rewrite wrapper byte-for-byte compatible with detailed ou
     assert.deepEqual(detailed.diagnostics.fallbackSegments, [fixture.segments[0].index])
   } finally {
     await disposeFixture(fixture)
+    t.mock.timers.reset()
   }
 })
 
