@@ -1,0 +1,1019 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { extractPageSegments } from '../ai/page-segments'
+import { createAiModel, resolveAiConfig, type AiConfig } from '../ai/provider'
+import { buildPageCandidate } from '../translation/candidate'
+import { canonicalizeJson, sha256 } from '../translation/hash'
+import {
+  applyPreparedTranslationJob,
+  cancelTranslationJob,
+  invalidateTranslationManifestForPages,
+  runTranslationJob,
+  type ExpectedPageSource,
+  type PageMutationChannel,
+  type TranslationJobDeps
+} from '../translation/job'
+import { translationJobStore } from '../translation/job-store-client'
+import {
+  buildTranslationDocumentPlan,
+  type TranslationDocumentPlan
+} from '../translation/preflight'
+import { createPageTranslator, type CachedTranslationResponse } from '../translation/provider'
+import { makeManifest, type TranslationJobManifest } from '../translation/types'
+import { loadSource } from '../pdfx/source'
+import type { OcrWord } from '../ocr/types'
+import type { DocEntry, PageEntry } from '../types'
+import type { Collection } from './useCollection'
+
+export type TranslationPageDisplayState =
+  | 'pending'
+  | 'translated'
+  | 'candidate ready'
+  | 'warning'
+  | 'failed'
+
+export interface TranslationPageRow {
+  pageId: string
+  state: TranslationPageDisplayState
+  attempts: number | null
+  issueCodes: string[]
+}
+
+export interface RecoveryPageIdentity {
+  pageId: string
+  sourceHash: string
+  sourcePageIndex: number
+}
+
+export type RecoverableTranslationMatch =
+  | { resumable: true; runtimePageIds: Record<string, string> }
+  | { resumable: false; runtimePageIds: Record<string, never>; reason: string }
+
+export interface TranslationJobControls {
+  canCancel: boolean
+  canRetry: boolean
+  canDiscard: boolean
+  canApply: boolean
+}
+
+export interface TranslationPageProvenance {
+  kind: 'passed' | 'warning' | 'modified'
+  label: 'PDF structure passed' | 'Layout review advised' | 'Modified after check'
+}
+
+export interface TranslationPreflightSummary {
+  status: 'idle' | 'loading' | 'ready' | 'error'
+  supportedPages: number
+  reviewPages: number
+  reviewItems: Array<{
+    pageId: string
+    pageNumber: number
+    kind: 'ocr-review' | 'unsupported'
+    reason: string
+  }>
+  estimatedCalls: number
+  error: string | null
+}
+
+export interface RecoverableTranslationJob {
+  manifest: TranslationJobManifest
+  match: RecoverableTranslationMatch
+}
+
+export interface TranslationIssueFocus {
+  pageId: string
+  issueCode?: string
+}
+
+export interface UseTranslationJobOptions {
+  docs: DocEntry[]
+  getOcrWords: (key: string) => OcrWord[] | undefined
+  replacePageSources: Collection['replacePageSources']
+  pageMutations: PageMutationChannel
+  onSelectPage: (docId: string, pageId: string) => void
+}
+
+export interface TranslationJobView {
+  open: boolean
+  targetLanguage: string
+  config: AiConfig
+  configError: string | null
+  storeAvailable: boolean
+  preflight: TranslationPreflightSummary
+  manifest: TranslationJobManifest | null
+  recoverableJobs: RecoverableTranslationJob[]
+  rows: TranslationPageRow[]
+  guarantees: string[]
+  controls: TranslationJobControls | null
+  running: boolean
+  error: string | null
+  focusedIssue: TranslationIssueFocus | null
+  provenanceByPageId: Readonly<Record<string, TranslationPageProvenance>>
+  modifiedAfterCheck: ReadonlySet<string>
+  openPanel(): void
+  closePanel(): void
+  setTargetLanguage(language: string): void
+  refreshPreflight(): Promise<void>
+  start(): Promise<void>
+  resume(jobId: string): Promise<void>
+  retryFailed(): Promise<void>
+  apply(): Promise<void>
+  cancel(): Promise<void>
+  discard(jobId?: string): Promise<void>
+  focusIssue(pageId: string, issueCode?: string): void
+}
+
+interface PlanBinding {
+  manifestPageId: string
+  runtimePageId: string
+}
+
+interface BuiltPlan {
+  plan: TranslationDocumentPlan
+  runtimePageIds: Record<string, string>
+  supportedPages: number
+  reviewPages: number
+  reviewItems: TranslationPreflightSummary['reviewItems']
+}
+
+const EMPTY_PREFLIGHT: TranslationPreflightSummary = {
+  status: 'idle',
+  supportedPages: 0,
+  reviewPages: 0,
+  reviewItems: [],
+  estimatedCalls: 0,
+  error: null
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function pageById(docs: readonly DocEntry[], pageId: string): PageEntry | null {
+  return docs.flatMap((doc) => doc.pages).find((page) => page.id === pageId) ?? null
+}
+
+function docForPage(docs: readonly DocEntry[], pageId: string): DocEntry | null {
+  return docs.find((doc) => doc.pages.some((page) => page.id === pageId)) ?? null
+}
+
+async function sourceHashesById(docs: readonly DocEntry[]): Promise<Map<string, string>> {
+  const sources = new Map(
+    docs.flatMap((doc) => doc.pages).map((page) => [page.source.id, page.source.bytes])
+  )
+  return new Map(
+    await Promise.all(
+      [...sources].map(async ([sourceId, bytes]) => [sourceId, await sha256(bytes)] as const)
+    )
+  )
+}
+
+async function currentRecoveryIdentities(
+  docs: readonly DocEntry[]
+): Promise<RecoveryPageIdentity[]> {
+  const hashes = await sourceHashesById(docs)
+  return docs.flatMap((doc) =>
+    doc.pages.map((page) => ({
+      pageId: page.id,
+      sourceHash: hashes.get(page.source.id) as string,
+      sourcePageIndex: page.pageIndex
+    }))
+  )
+}
+
+async function buildPlanForBindings(
+  docs: readonly DocEntry[],
+  bindings: readonly PlanBinding[],
+  targetLanguage: string,
+  getOcrWords: (key: string) => OcrWord[] | undefined
+): Promise<BuiltPlan> {
+  if (bindings.length === 0) throw new Error('Open at least one PDF page before translation.')
+  const hashes = await sourceHashesById(docs)
+  const identities = bindings.map(({ manifestPageId, runtimePageId }) => {
+    const page = pageById(docs, runtimePageId)
+    if (!page) throw new Error(`The open document no longer contains page ${runtimePageId}.`)
+    return {
+      manifestPageId,
+      page,
+      sourceHash: hashes.get(page.source.id) as string
+    }
+  })
+  const sourceHash = await sha256(
+    canonicalizeJson(
+      identities
+        .map(({ sourceHash: pageHash, page }) => ({
+          sourceHash: pageHash,
+          sourcePageIndex: page.pageIndex
+        }))
+        .sort((a, b) => {
+          const left = `${a.sourceHash}:${a.sourcePageIndex}`
+          const right = `${b.sourceHash}:${b.sourcePageIndex}`
+          return left < right ? -1 : left > right ? 1 : 0
+        })
+    )
+  )
+  const pages = await Promise.all(
+    identities.map(async ({ manifestPageId, page }) => ({
+      pageId: manifestPageId,
+      segments: await extractPageSegments(page),
+      ocrWords: getOcrWords(`${page.source.id}:${page.pageIndex}`)
+    }))
+  )
+  const plan = buildTranslationDocumentPlan({ sourceHash, targetLanguage, pages })
+  const supportedPages = plan.pages.filter(({ kind }) => kind === 'text-native').length
+  const reviewItems = plan.pages.flatMap((plannedPage, pageNumber) => {
+    if (plannedPage.kind === 'text-native') return []
+    return [
+      {
+        pageId: bindings[pageNumber].runtimePageId,
+        pageNumber: pageNumber + 1,
+        kind: plannedPage.kind,
+        reason:
+          plannedPage.kind === 'ocr-review'
+            ? 'Text recognition is available, but this page needs review before translation.'
+            : 'No reliable text layer was found for provider translation.'
+      }
+    ]
+  })
+  return {
+    plan,
+    runtimePageIds: Object.fromEntries(
+      bindings.map(({ manifestPageId, runtimePageId }) => [manifestPageId, runtimePageId])
+    ),
+    supportedPages,
+    reviewPages: plan.pages.length - supportedPages,
+    reviewItems
+  }
+}
+
+function initialBindings(docs: readonly DocEntry[]): PlanBinding[] {
+  return docs.flatMap((doc) =>
+    doc.pages.map((page) => ({
+      manifestPageId: page.id,
+      runtimePageId: page.id
+    }))
+  )
+}
+
+function bindingsForRecovery(
+  manifest: TranslationJobManifest,
+  match: RecoverableTranslationMatch
+): PlanBinding[] {
+  if (!match.resumable) return []
+  return manifest.pages.map((page) => ({
+    manifestPageId: page.pageId,
+    runtimePageId: match.runtimePageIds[page.pageId]
+  }))
+}
+
+export function translationGuaranteeLabels(manifest: TranslationJobManifest): string[] {
+  const labels: string[] = []
+  if (manifest.guarantees.pdfStructure === 'passed') labels.push('PDF structure passed')
+  if (manifest.guarantees.layout === 'warning') labels.push('Layout review advised')
+  if (manifest.guarantees.linguistic === 'not-reviewed') {
+    labels.push('Linguistic review not performed')
+  }
+  return labels
+}
+
+export async function validatedResponseCacheEntry(
+  requestHash: string,
+  responseHash: string,
+  bytes: Uint8Array | null
+): Promise<CachedTranslationResponse | null> {
+  if (!bytes || (await sha256(bytes)) !== responseHash) return null
+  return { requestHash, responseHash, bytes }
+}
+
+export function translationPageRows(
+  manifest: TranslationJobManifest,
+  attempts: Readonly<Record<string, number>> = {}
+): TranslationPageRow[] {
+  return manifest.pages.map((page) => {
+    const warning = page.issues.some(({ severity }) => severity === 'warning')
+    const state: TranslationPageDisplayState =
+      page.state === 'candidate-ready' || page.state === 'accepted'
+        ? warning
+          ? 'warning'
+          : 'candidate ready'
+        : page.state
+    return {
+      pageId: page.pageId,
+      state,
+      attempts: attempts[page.pageId] ?? null,
+      issueCodes: page.issues.map(({ code }) => code)
+    }
+  })
+}
+
+export function matchRecoverableTranslationJob(
+  manifest: TranslationJobManifest,
+  currentPages: readonly RecoveryPageIdentity[]
+): RecoverableTranslationMatch {
+  if (manifest.pages.some((page) => page.sourcePageIndex === undefined)) {
+    return {
+      resumable: false,
+      runtimePageIds: {},
+      reason: 'The durable source identity is incomplete.'
+    }
+  }
+
+  const byIdentity = new Map<string, RecoveryPageIdentity[]>()
+  for (const page of currentPages) {
+    const key = `${page.sourceHash}:${page.sourcePageIndex}`
+    const matches = byIdentity.get(key) ?? []
+    matches.push(page)
+    byIdentity.set(key, matches)
+  }
+
+  const runtimePageIds: Record<string, string> = {}
+  const usedRuntimeIds = new Set<string>()
+  for (const page of manifest.pages) {
+    const key = `${page.sourceHash}:${page.sourcePageIndex as number}`
+    const matches = byIdentity.get(key) ?? []
+    if (matches.length !== 1 || usedRuntimeIds.has(matches[0].pageId)) {
+      return {
+        resumable: false,
+        runtimePageIds: {},
+        reason: 'Not every source identity matches one currently open page.'
+      }
+    }
+    runtimePageIds[page.pageId] = matches[0].pageId
+    usedRuntimeIds.add(matches[0].pageId)
+  }
+  return { resumable: true, runtimePageIds }
+}
+
+export function translationJobControls(
+  manifest: TranslationJobManifest,
+  running: boolean,
+  resumable = true
+): TranslationJobControls {
+  const terminal = manifest.state === 'applied' || manifest.state === 'cancelled'
+  return {
+    canCancel: resumable && !terminal,
+    canRetry: resumable && !running && manifest.state === 'failed',
+    canDiscard: !running && manifest.state !== 'applied',
+    canApply: resumable && !running && manifest.state === 'ready'
+  }
+}
+
+export function translationPageProvenance(
+  manifest: TranslationJobManifest | null,
+  pageId: string,
+  modifiedPageIds: ReadonlySet<string> = new Set()
+): TranslationPageProvenance | null {
+  if (!manifest) return null
+  if (modifiedPageIds.has(pageId)) return { kind: 'modified', label: 'Modified after check' }
+  const page = manifest.pages.find((candidate) => candidate.pageId === pageId)
+  if (!page || !page.candidateHash) return null
+  if (page.issues.some(({ code }) => code === 'modified-after-check')) {
+    return { kind: 'modified', label: 'Modified after check' }
+  }
+  if (page.issues.some(({ severity }) => severity === 'warning')) {
+    return { kind: 'warning', label: 'Layout review advised' }
+  }
+  if (page.state === 'candidate-ready' || page.state === 'accepted') {
+    return { kind: 'passed', label: 'PDF structure passed' }
+  }
+  return null
+}
+
+export function useTranslationJob(options: UseTranslationJobOptions): TranslationJobView {
+  const [open, setOpen] = useState(false)
+  const [targetLanguage, setTargetLanguageState] = useState('fr')
+  const [preflight, setPreflight] = useState<TranslationPreflightSummary>(EMPTY_PREFLIGHT)
+  const [manifest, setManifest] = useState<TranslationJobManifest | null>(null)
+  const [recoverableJobs, setRecoverableJobs] = useState<RecoverableTranslationJob[]>([])
+  const [running, setRunning] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [focusedIssue, setFocusedIssue] = useState<TranslationIssueFocus | null>(null)
+  const [attempts, setAttempts] = useState<Record<string, number>>({})
+  const [modifiedAfterCheck, setModifiedAfterCheck] = useState<Set<string>>(new Set())
+
+  const mountedRef = useRef(false)
+  const docsRef = useRef(options.docs)
+  const getOcrWordsRef = useRef(options.getOcrWords)
+  const replacePageSourcesRef = useRef(options.replacePageSources)
+  const selectPageRef = useRef(options.onSelectPage)
+  const manifestRef = useRef<TranslationJobManifest | null>(null)
+  const runtimePageIdsRef = useRef<Record<string, string>>({})
+  const activePlanRef = useRef<TranslationDocumentPlan | null>(null)
+  const operationControllerRef = useRef<AbortController | null>(null)
+  const operationPromiseRef = useRef<Promise<void> | null>(null)
+  const operationIdRef = useRef(0)
+  const recoveryIdRef = useRef(0)
+  const preflightIdRef = useRef(0)
+
+  docsRef.current = options.docs
+  getOcrWordsRef.current = options.getOcrWords
+  replacePageSourcesRef.current = options.replacePageSources
+  selectPageRef.current = options.onSelectPage
+
+  const config = useMemo(resolveAiConfig, [])
+  const storeAvailable = typeof window !== 'undefined' && Boolean(window.api?.translationJobs)
+  const configError = !storeAvailable
+    ? 'Reliable translation staging is unavailable in this build.'
+    : config.provider === 'mock'
+      ? 'Choose a configured translation provider before starting.'
+      : !config.ready
+        ? `Add credentials or a configured endpoint for ${config.provider}.`
+        : null
+
+  const acceptManifest = useCallback((next: TranslationJobManifest | null) => {
+    manifestRef.current = next
+    if (mountedRef.current) setManifest(next)
+  }, [])
+
+  const refreshRecoverableJobs = useCallback(async (): Promise<void> => {
+    const requestId = ++recoveryIdRef.current
+    if (!storeAvailable) {
+      if (mountedRef.current) setRecoverableJobs([])
+      return
+    }
+    try {
+      const [stored, identities] = await Promise.all([
+        translationJobStore.listRecoverable(),
+        currentRecoveryIdentities(docsRef.current)
+      ])
+      if (!mountedRef.current || requestId !== recoveryIdRef.current) return
+      setRecoverableJobs(
+        stored
+          .filter(({ jobId }) => jobId !== manifestRef.current?.jobId)
+          .map((recoverable) => {
+            const identityMatch = matchRecoverableTranslationJob(recoverable, identities)
+            const providerMatches =
+              recoverable.provider === config.provider && recoverable.model === config.model
+            return {
+              manifest: recoverable,
+              match:
+                identityMatch.resumable && !providerMatches
+                  ? {
+                      resumable: false as const,
+                      runtimePageIds: {},
+                      reason: `This job requires ${recoverable.provider} / ${recoverable.model}; the current configuration is ${config.provider} / ${config.model}.`
+                    }
+                  : identityMatch
+            }
+          })
+      )
+    } catch (cause) {
+      if (!mountedRef.current || requestId !== recoveryIdRef.current) return
+      setError(errorMessage(cause))
+      setRecoverableJobs([])
+    }
+  }, [config.model, config.provider, storeAvailable])
+
+  const runPreflight = useCallback(
+    async (
+      bindings = initialBindings(docsRef.current),
+      language = targetLanguage
+    ): Promise<BuiltPlan> => {
+      const requestId = ++preflightIdRef.current
+      if (mountedRef.current) {
+        setPreflight({
+          status: 'loading',
+          supportedPages: 0,
+          reviewPages: 0,
+          reviewItems: [],
+          estimatedCalls: 0,
+          error: null
+        })
+      }
+      try {
+        const built = await buildPlanForBindings(
+          docsRef.current,
+          bindings,
+          language,
+          getOcrWordsRef.current
+        )
+        if (mountedRef.current && requestId === preflightIdRef.current) {
+          setPreflight({
+            status: 'ready',
+            supportedPages: built.supportedPages,
+            reviewPages: built.reviewPages,
+            reviewItems: built.reviewItems,
+            estimatedCalls: built.supportedPages,
+            error: null
+          })
+        }
+        return built
+      } catch (cause) {
+        if (mountedRef.current && requestId === preflightIdRef.current) {
+          setPreflight({
+            status: 'error',
+            supportedPages: 0,
+            reviewPages: 0,
+            reviewItems: [],
+            estimatedCalls: 0,
+            error: errorMessage(cause)
+          })
+        }
+        throw cause
+      }
+    },
+    [targetLanguage]
+  )
+
+  const createDeps = useCallback(
+    (
+      jobId: string,
+      plan: TranslationDocumentPlan,
+      runtimePageIds: Readonly<Record<string, string>>
+    ): TranslationJobDeps => {
+      if (!storeAvailable) throw new Error('Reliable translation staging is unavailable.')
+      if (configError) throw new Error(configError)
+      const model = createAiModel(config)
+      const translator = createPageTranslator({
+        model,
+        cache: {
+          async read(requestHash) {
+            const current = manifestRef.current
+            if (!current || current.jobId !== jobId) return null
+            const page = current.pages.find(
+              (candidate) =>
+                candidate.requestHash === requestHash && candidate.responseHash !== undefined
+            )
+            if (!page?.responseHash) return null
+            const bytes = await translationJobStore.readArtifact(
+              jobId,
+              page.responseHash,
+              'response.json'
+            )
+            return validatedResponseCacheEntry(requestHash, page.responseHash, bytes)
+          },
+          write(requestHash, responseHash, bytes) {
+            void requestHash
+            return translationJobStore.writeArtifact(jobId, responseHash, 'response.json', bytes)
+          }
+        },
+        onAttempt(pageId) {
+          if (!mountedRef.current) return
+          setAttempts((current) => ({
+            ...current,
+            [pageId]: (current[pageId] ?? 0) + 1
+          }))
+        }
+      })
+
+      return {
+        async translatePage(pageId, signal) {
+          signal.throwIfAborted()
+          const response = await translator.translatePage(plan, pageId, signal)
+          signal.throwIfAborted()
+          return response
+        },
+        async buildCandidate(pageId, response) {
+          const current = manifestRef.current
+          const record = current?.pages.find((page) => page.pageId === pageId)
+          const planned = plan.pages.find((page) => page.pageId === pageId)
+          if (!record || record.sourcePageIndex === undefined || !planned) {
+            throw new Error(`Frozen translation source is unavailable for page ${pageId}.`)
+          }
+          const bytes = await translationJobStore.readArtifact(
+            jobId,
+            record.sourceHash,
+            'source.pdf'
+          )
+          if (!bytes) throw new Error(`Frozen source artifact is missing for page ${pageId}.`)
+          const loaded = await loadSource(bytes)
+          const size = loaded.sizes[record.sourcePageIndex]
+          if (!size) {
+            await loaded.source.pdf.destroy().catch(() => undefined)
+            throw new Error(`Frozen source index is invalid for page ${pageId}.`)
+          }
+          try {
+            return await buildPageCandidate({
+              pageId,
+              entry: {
+                id: pageId,
+                source: loaded.source,
+                pageIndex: record.sourcePageIndex,
+                width: size.width,
+                height: size.height
+              },
+              segments: planned.segments,
+              response
+            })
+          } finally {
+            await loaded.source.pdf.destroy().catch(() => undefined)
+          }
+        },
+        persist(next) {
+          return translationJobStore.writeManifest(next)
+        },
+        async applyBatch(candidates, expectedSources) {
+          const loaded: Awaited<ReturnType<typeof loadSource>>[] = []
+          try {
+            for (const candidate of candidates) {
+              loaded.push(await loadSource(candidate.bytes))
+            }
+            const replacements = candidates.map((candidate, index) => {
+              const runtimePageId = runtimePageIds[candidate.pageId]
+              const source = loaded[index]
+              if (!runtimePageId || !source.sizes[0]) {
+                throw new Error(`Current page mapping is missing for ${candidate.pageId}.`)
+              }
+              return { pageId: runtimePageId, source: source.source, pageIndex: 0 }
+            })
+            const runtimeExpected: ExpectedPageSource[] = expectedSources.map((expected) => {
+              const runtimePageId = runtimePageIds[expected.pageId]
+              if (!runtimePageId) {
+                throw new Error(`Current page mapping is missing for ${expected.pageId}.`)
+              }
+              return { ...expected, pageId: runtimePageId }
+            })
+            replacePageSourcesRef.current(replacements, {
+              expectedSources: runtimeExpected,
+              emitMutation: false
+            })
+          } catch (cause) {
+            await Promise.all(
+              loaded.map(({ source }) => source.pdf.destroy().catch(() => undefined))
+            )
+            throw cause
+          }
+        },
+        async readCurrentPage(pageId) {
+          const runtimePageId = runtimePageIds[pageId]
+          if (!runtimePageId) return null
+          const page = pageById(docsRef.current, runtimePageId)
+          return page
+            ? {
+                bytes: Uint8Array.from(page.source.bytes),
+                pageIndex: page.pageIndex,
+                revision: page.source.id
+              }
+            : null
+        },
+        artifacts: {
+          write(hash, kind, bytes) {
+            return translationJobStore.writeArtifact(jobId, hash, kind, bytes)
+          },
+          read(hash, kind) {
+            return translationJobStore.readArtifact(jobId, hash, kind)
+          }
+        }
+      }
+    },
+    [config, configError, storeAvailable]
+  )
+
+  const runOperation = useCallback(
+    async (
+      incoming: TranslationJobManifest,
+      built: BuiltPlan,
+      operation: 'prepare' | 'apply'
+    ): Promise<void> => {
+      const operationId = ++operationIdRef.current
+      const controller = new AbortController()
+      operationControllerRef.current?.abort()
+      operationControllerRef.current = controller
+      runtimePageIdsRef.current = { ...built.runtimePageIds }
+      activePlanRef.current = built.plan
+      acceptManifest(incoming)
+      if (mountedRef.current) {
+        setRunning(true)
+        setError(null)
+        setModifiedAfterCheck(new Set())
+      }
+
+      const execute = async (): Promise<void> => {
+        try {
+          const deps = createDeps(incoming.jobId, built.plan, built.runtimePageIds)
+          const next =
+            operation === 'apply'
+              ? await applyPreparedTranslationJob(incoming, deps, controller.signal, acceptManifest)
+              : await runTranslationJob(incoming, deps, controller.signal, acceptManifest)
+          if (controller.signal.aborted || operationId !== operationIdRef.current) return
+          acceptManifest(next)
+          await refreshRecoverableJobs()
+        } catch (cause) {
+          if (
+            controller.signal.aborted ||
+            (cause !== null &&
+              typeof cause === 'object' &&
+              'name' in cause &&
+              cause.name === 'AbortError')
+          ) {
+            return
+          }
+          if (mountedRef.current && operationId === operationIdRef.current) {
+            setError(errorMessage(cause))
+          }
+        } finally {
+          if (mountedRef.current && operationId === operationIdRef.current) setRunning(false)
+          if (operationControllerRef.current === controller) {
+            operationControllerRef.current = null
+          }
+        }
+      }
+      const promise = execute()
+      operationPromiseRef.current = promise
+      await promise
+      if (operationPromiseRef.current === promise) operationPromiseRef.current = null
+    },
+    [acceptManifest, createDeps, refreshRecoverableJobs]
+  )
+
+  const refreshPreflight = useCallback(async (): Promise<void> => {
+    try {
+      await runPreflight()
+    } catch {
+      // The detailed recovery action is already exposed in the preflight state.
+    }
+  }, [runPreflight])
+
+  const start = useCallback(async (): Promise<void> => {
+    if (configError) {
+      setError(configError)
+      return
+    }
+    try {
+      const built = await runPreflight()
+      if (built.reviewPages > 0) {
+        throw new Error(
+          `${built.reviewPages} page${built.reviewPages === 1 ? '' : 's'} require review before provider calls.`
+        )
+      }
+      const next = makeManifest({
+        sourceHash: built.plan.sourceHash,
+        targetLanguage,
+        pageIds: built.plan.pages.map(({ pageId }) => pageId),
+        provider: config.provider,
+        model: config.model,
+        now: new Date()
+      })
+      setAttempts({})
+      await runOperation(next, built, 'prepare')
+    } catch (cause) {
+      if (mountedRef.current) setError(errorMessage(cause))
+    }
+  }, [config, configError, runOperation, runPreflight, targetLanguage])
+
+  const resume = useCallback(
+    async (jobId: string): Promise<void> => {
+      const recoverable = recoverableJobs.find(({ manifest: item }) => item.jobId === jobId)
+      if (!recoverable) {
+        setError('This recoverable translation job is no longer available.')
+        return
+      }
+      if (!recoverable.match.resumable) {
+        setError(recoverable.match.reason)
+        return
+      }
+      if (configError) {
+        setError(configError)
+        return
+      }
+      try {
+        const built = await runPreflight(
+          bindingsForRecovery(recoverable.manifest, recoverable.match),
+          recoverable.manifest.targetLanguage
+        )
+        if (built.reviewPages > 0 || built.plan.sourceHash !== recoverable.manifest.sourceHash) {
+          throw new Error('The open pages no longer match the recoverable source identity.')
+        }
+        setTargetLanguageState(recoverable.manifest.targetLanguage)
+        setAttempts({})
+        await runOperation(recoverable.manifest, built, 'prepare')
+      } catch (cause) {
+        if (mountedRef.current) setError(errorMessage(cause))
+      }
+    },
+    [configError, recoverableJobs, runOperation, runPreflight]
+  )
+
+  const retryFailed = useCallback(async (): Promise<void> => {
+    const current = manifestRef.current
+    if (!current) return
+    try {
+      const bindings = current.pages.map(({ pageId }) => ({
+        manifestPageId: pageId,
+        runtimePageId: runtimePageIdsRef.current[pageId]
+      }))
+      const built = await runPreflight(bindings, current.targetLanguage)
+      if (built.reviewPages > 0 || built.plan.sourceHash !== current.sourceHash) {
+        throw new Error('The current pages no longer match the frozen translation source.')
+      }
+      await runOperation(current, built, 'prepare')
+    } catch (cause) {
+      if (mountedRef.current) setError(errorMessage(cause))
+    }
+  }, [runOperation, runPreflight])
+
+  const apply = useCallback(async (): Promise<void> => {
+    const current = manifestRef.current
+    const plan = activePlanRef.current
+    if (!current || !plan) return
+    const built: BuiltPlan = {
+      plan,
+      runtimePageIds: { ...runtimePageIdsRef.current },
+      supportedPages: plan.pages.length,
+      reviewPages: 0,
+      reviewItems: []
+    }
+    await runOperation(current, built, 'apply')
+  }, [runOperation])
+
+  const cancel = useCallback(async (): Promise<void> => {
+    const current = manifestRef.current
+    if (!current || current.state === 'applied' || current.state === 'cancelled') return
+    ++operationIdRef.current
+    operationControllerRef.current?.abort()
+    await operationPromiseRef.current?.catch(() => undefined)
+    try {
+      const next = await cancelTranslationJob(
+        manifestRef.current ?? current,
+        { persist: (value) => translationJobStore.writeManifest(value) },
+        acceptManifest
+      )
+      acceptManifest(next)
+      if (mountedRef.current) setRunning(false)
+      await refreshRecoverableJobs()
+    } catch (cause) {
+      if (mountedRef.current) setError(errorMessage(cause))
+    }
+  }, [acceptManifest, refreshRecoverableJobs])
+
+  const discard = useCallback(
+    async (jobId?: string): Promise<void> => {
+      const target = jobId ?? manifestRef.current?.jobId
+      if (!target || running) return
+      try {
+        await translationJobStore.delete(target)
+        if (manifestRef.current?.jobId === target) {
+          acceptManifest(null)
+          runtimePageIdsRef.current = {}
+          activePlanRef.current = null
+          if (mountedRef.current) {
+            setFocusedIssue(null)
+            setAttempts({})
+            setModifiedAfterCheck(new Set())
+          }
+        }
+        await refreshRecoverableJobs()
+      } catch (cause) {
+        if (mountedRef.current) setError(errorMessage(cause))
+      }
+    },
+    [acceptManifest, refreshRecoverableJobs, running]
+  )
+
+  const focusIssue = useCallback((pageId: string, issueCode?: string): void => {
+    const durablePageId =
+      Object.entries(runtimePageIdsRef.current).find(([, runtime]) => runtime === pageId)?.[0] ??
+      pageId
+    const runtimePageId = runtimePageIdsRef.current[durablePageId] ?? pageId
+    const doc = docForPage(docsRef.current, runtimePageId)
+    if (doc) selectPageRef.current(doc.id, runtimePageId)
+    const resolvedIssueCode =
+      issueCode ??
+      manifestRef.current?.pages.find((page) => page.pageId === durablePageId)?.issues[0]?.code
+    setOpen(true)
+    setFocusedIssue({ pageId: durablePageId, issueCode: resolvedIssueCode })
+  }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    void refreshRecoverableJobs()
+    return () => {
+      mountedRef.current = false
+      ++operationIdRef.current
+      ++recoveryIdRef.current
+      ++preflightIdRef.current
+      operationControllerRef.current?.abort()
+    }
+  }, [refreshRecoverableJobs])
+
+  useEffect(() => {
+    void refreshRecoverableJobs()
+  }, [options.docs, refreshRecoverableJobs])
+
+  useEffect(() => {
+    if (!open || manifestRef.current) return
+    void refreshPreflight()
+  }, [open, targetLanguage, options.docs, refreshPreflight])
+
+  const invalidateCheckedPages = useCallback(
+    (candidatePageIds: readonly string[]): void => {
+      const current = manifestRef.current
+      if (!current) return
+      const candidateSet = new Set(candidatePageIds)
+      const checkedPageIds = current.pages
+        .filter((page) => candidateSet.has(page.pageId) && Boolean(page.candidateHash))
+        .map((page) => page.pageId)
+      if (checkedPageIds.length === 0) return
+
+      if (mountedRef.current) {
+        setModifiedAfterCheck((previous) => {
+          const next = new Set(previous)
+          for (const pageId of checkedPageIds) next.add(pageId)
+          return next
+        })
+      }
+      if (current.state === 'applied' || current.state === 'cancelled') return
+
+      ++operationIdRef.current
+      operationControllerRef.current?.abort()
+      const pending = operationPromiseRef.current
+      void (async () => {
+        await pending?.catch(() => undefined)
+        const latest = manifestRef.current
+        if (!latest || latest.state === 'applied' || latest.state === 'cancelled') return
+        const stillChecked = latest.pages
+          .filter((page) => candidateSet.has(page.pageId) && Boolean(page.candidateHash))
+          .map((page) => page.pageId)
+        if (stillChecked.length === 0) return
+        const next = invalidateTranslationManifestForPages(latest, stillChecked)
+        acceptManifest(next)
+        if (mountedRef.current) setRunning(false)
+        try {
+          await translationJobStore.writeManifest(next)
+        } catch (cause) {
+          if (mountedRef.current) setError(errorMessage(cause))
+        }
+      })()
+    },
+    [acceptManifest]
+  )
+
+  useEffect(
+    () =>
+      options.pageMutations.subscribe((event) => {
+        const inverse = new Map(
+          Object.entries(runtimePageIdsRef.current).map(([durable, runtime]) => [runtime, durable])
+        )
+        invalidateCheckedPages(
+          event.pageIds.map((pageId) => inverse.get(pageId)).filter(Boolean) as string[]
+        )
+      }),
+    [invalidateCheckedPages, options.pageMutations]
+  )
+
+  useEffect(() => {
+    const current = manifestRef.current
+    if (!current) return
+    const openPageIds = new Set(options.docs.flatMap((doc) => doc.pages.map((page) => page.id)))
+    const missingCheckedPages = current.pages
+      .filter(
+        (page) =>
+          Boolean(page.candidateHash) &&
+          !openPageIds.has(runtimePageIdsRef.current[page.pageId] ?? page.pageId)
+      )
+      .map((page) => page.pageId)
+    invalidateCheckedPages(missingCheckedPages)
+  }, [invalidateCheckedPages, options.docs])
+
+  const rows = useMemo(
+    () => (manifest ? translationPageRows(manifest, attempts) : []),
+    [attempts, manifest]
+  )
+  const guarantees = useMemo(
+    () => (manifest ? translationGuaranteeLabels(manifest) : []),
+    [manifest]
+  )
+  const controls = useMemo(
+    () => (manifest ? translationJobControls(manifest, running) : null),
+    [manifest, running]
+  )
+  const provenanceByPageId = useMemo(() => {
+    if (!manifest) return {}
+    return Object.fromEntries(
+      manifest.pages.flatMap((page) => {
+        const provenance = translationPageProvenance(manifest, page.pageId, modifiedAfterCheck)
+        const runtimePageId = runtimePageIdsRef.current[page.pageId]
+        return provenance && runtimePageId ? [[runtimePageId, provenance]] : []
+      })
+    )
+  }, [manifest, modifiedAfterCheck])
+
+  return {
+    open,
+    targetLanguage,
+    config,
+    configError,
+    storeAvailable,
+    preflight,
+    manifest,
+    recoverableJobs,
+    rows,
+    guarantees,
+    controls,
+    running,
+    error,
+    focusedIssue,
+    provenanceByPageId,
+    modifiedAfterCheck,
+    openPanel: () => setOpen(true),
+    closePanel: () => setOpen(false),
+    setTargetLanguage: setTargetLanguageState,
+    refreshPreflight,
+    start,
+    resume,
+    retryFailed,
+    apply,
+    cancel,
+    discard,
+    focusIssue
+  }
+}

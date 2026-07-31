@@ -8,6 +8,7 @@ interface ToolbarProps {
   busy: boolean
   zoom: number
   aiOpen: boolean
+  translateOpen: boolean
   onZoomIn: () => void
   onZoomOut: () => void
   onZoomReset: () => void
@@ -15,6 +16,7 @@ interface ToolbarProps {
   onExportPdf: () => void
   onExportZip: () => void
   onToggleAi: () => void
+  onToggleTranslate: () => void
 }
 
 const isMac = window.api.platform === 'darwin'
@@ -25,13 +27,15 @@ export function Toolbar({
   busy,
   zoom,
   aiOpen,
+  translateOpen,
   onZoomIn,
   onZoomOut,
   onZoomReset,
   onOpen,
   onExportPdf,
   onExportZip,
-  onToggleAi
+  onToggleAi,
+  onToggleTranslate
 }: ToolbarProps): React.JSX.Element {
   const stars = useGitHubStars(isWeb ? 'AlexandrosGounis/pdfx' : null)
   return (
@@ -81,10 +85,27 @@ export function Toolbar({
           </button>
         </div>
       )}
-      <button className="btn glass" onClick={onExportPdf} disabled={busy || documentCount === 0}>
+      <button
+        id="translate-button"
+        className={`btn glass translate-btn${translateOpen ? ' active' : ''}`}
+        aria-expanded={translateOpen}
+        aria-controls="translation-panel"
+        onClick={onToggleTranslate}
+      >
+        Translate
+      </button>
+      <button
+        className="btn glass export-btn"
+        onClick={onExportPdf}
+        disabled={busy || documentCount === 0}
+      >
         Export PDF
       </button>
-      <button className="btn glass" onClick={onExportZip} disabled={busy || documentCount === 0}>
+      <button
+        className="btn glass export-btn"
+        onClick={onExportZip}
+        disabled={busy || documentCount === 0}
+      >
         Export ZIP
       </button>
       {isWeb && (

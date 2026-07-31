@@ -5,6 +5,7 @@ export type Sleep = (milliseconds: number) => Promise<void>
 export interface RetryProviderCallOptions {
   signal: AbortSignal
   sleep: Sleep
+  onAttempt?: (attempt: number) => void
 }
 
 export class RetryPolicyError extends Error {
@@ -59,6 +60,7 @@ export async function retryProviderCall<T>(
 
   for (let attempt = 1; attempt <= maximumAttempts; attempt++) {
     options.signal.throwIfAborted()
+    options.onAttempt?.(attempt)
     try {
       return await operation()
     } catch (error) {

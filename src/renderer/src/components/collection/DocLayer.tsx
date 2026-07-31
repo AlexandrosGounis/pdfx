@@ -6,6 +6,7 @@ import type { PageRef } from '../../app/types'
 import type { MarkMap } from '../../edit/types'
 import type { FormValuesBySource } from '../../forms/types'
 import type { ElementMap } from '../../elements/types'
+import type { TranslationPageProvenance } from '../../app/useTranslationJob'
 
 interface DocLayerProps {
   items: DocPlacement[]
@@ -18,6 +19,7 @@ interface DocLayerProps {
   marks: MarkMap
   formValues: FormValuesBySource
   elements: ElementMap
+  translationProvenance: Readonly<Record<string, TranslationPageProvenance>>
   intoDocId: string | null
   intoIndex: number
   intoGhostWidth: number
@@ -27,6 +29,7 @@ interface DocLayerProps {
   onOpenPage: (docId: string, pageId: string) => void
   onPageDragStart: (docId: string, pageId: string) => void
   onPageDragEnd: () => void
+  onTranslationProvenanceClick: (pageId: string) => void
   onAddPage: (docId: string) => void
 }
 
@@ -65,6 +68,7 @@ function DocLayerImpl(props: DocLayerProps): React.JSX.Element {
               marks={props.marks}
               formValues={props.formValues}
               elements={props.elements}
+              translationProvenance={props.translationProvenance}
               intoGhost={
                 intoDocId === doc.id
                   ? { index: intoIndex, width: intoGhostWidth, height: intoGhostHeight }
@@ -74,6 +78,7 @@ function DocLayerImpl(props: DocLayerProps): React.JSX.Element {
               onOpenPage={props.onOpenPage}
               onPageDragStart={props.onPageDragStart}
               onPageDragEnd={props.onPageDragEnd}
+              onTranslationProvenanceClick={props.onTranslationProvenanceClick}
               onAddPage={props.onAddPage}
             />
           </div>

@@ -16,6 +16,7 @@ import { useEditMode } from './full-view/edit/use-edit-mode'
 import { ToolCursor } from './full-view/edit/ToolCursor'
 import { FullViewChrome } from './full-view/FullViewChrome'
 import { FullViewPages } from './full-view/FullViewPages'
+import type { TranslationPageProvenance } from '../app/useTranslationJob'
 
 interface FullViewProps {
   docs: DocEntry[]
@@ -47,6 +48,8 @@ interface FullViewProps {
     pageHeight: number
   ) => void
   onActivePageChange: (pageId: string) => void
+  translationProvenance: Readonly<Record<string, TranslationPageProvenance>>
+  onTranslationProvenanceClick: (pageId: string) => void
   onClose: () => void
 }
 
@@ -68,6 +71,8 @@ export function FullView({
   onToggleTextMark,
   onUpdateText,
   onActivePageChange,
+  translationProvenance,
+  onTranslationProvenanceClick,
   onClose
 }: FullViewProps): React.JSX.Element {
   const s = useFullViewState(docs, startDocId, startPageId, originRect)
@@ -186,6 +191,8 @@ export function FullView({
           if (isMarkTool(edit.tool)) onToggleTextMark(pageId, elementId, edit.tool, span)
         }}
         onUpdateText={onUpdateText}
+        translationProvenance={translationProvenance}
+        onTranslationProvenanceClick={onTranslationProvenanceClick}
         setView={s.setView}
         resetView={controls.resetView}
         applyZoom={controls.applyZoom}

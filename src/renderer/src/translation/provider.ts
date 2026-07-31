@@ -67,6 +67,7 @@ export interface CreatePageTranslatorOptions {
   cache: TranslationResponseCache
   generateObject?: TranslationObjectGenerator
   sleep?: Sleep
+  onAttempt?: (pageId: string, attempt: number) => void
 }
 
 export interface TranslationJobPageTranslator extends PageTranslator {
@@ -386,6 +387,7 @@ export function createPageTranslator(
   const sleep = options.sleep ?? defaultSleep
 
   async function translateUncached(
+    pageId: string,
     requestHash: string,
     prompt: string,
     expectedIndexes: readonly number[],
@@ -411,7 +413,11 @@ export function createPageTranslator(
           )
           return validateStructuredResponse(generated, expectedIndexes)
         },
-        { signal, sleep }
+        {
+          signal,
+          sleep,
+          onAttempt: (attempt) => options.onAttempt?.(pageId, attempt)
+        }
       )
       signal.throwIfAborted()
       const bytes = new TextEncoder().encode(canonicalizeJson(object))
@@ -428,6 +434,7 @@ export function createPageTranslator(
   }
 
   function createInFlightTranslation(
+    pageId: string,
     requestHash: string,
     prompt: string,
     expectedIndexes: readonly number[]
@@ -436,7 +443,7 @@ export function createPageTranslator(
     const operationSignal = combinedSignal(controller.signal, operationController.signal)
     let entry: InFlightTranslation
     const promise = Promise.resolve()
-      .then(() => translateUncached(requestHash, prompt, expectedIndexes, operationSignal))
+      .then(() => translateUncached(pageId, requestHash, prompt, expectedIndexes, operationSignal))
       .finally(() => {
         entry.settled = true
         if (inFlight.get(requestHash) === entry) {
@@ -476,7 +483,7 @@ export function createPageTranslator(
         if (inFlight.get(requestHash) === entry) inFlight.delete(requestHash)
         entry = undefined
       }
-      entry ??= createInFlightTranslation(requestHash, prompt, expectedIndexes)
+      entry ??= createInFlightTranslation(pageId, requestHash, prompt, expectedIndexes)
       return waitForSharedTranslation(entry, signal)
     }
   }

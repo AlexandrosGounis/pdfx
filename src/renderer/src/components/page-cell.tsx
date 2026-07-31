@@ -12,6 +12,7 @@ import { MarkLayer } from './MarkLayer'
 import { ElementsLayer } from './elements/ElementsLayer'
 import { FormLayer } from './forms/FormLayer'
 import { buildPageDragImage } from './page-drag-image'
+import type { TranslationPageProvenance } from '../app/useTranslationJob'
 
 interface PageCellProps {
   docId: string
@@ -29,10 +30,12 @@ interface PageCellProps {
   elements: PageElement[] | undefined
   pagesDraggable: boolean
   visibleNumber: number
+  translationProvenance: TranslationPageProvenance | undefined
   onSelectPage: (docId: string, pageId: string) => void
   onOpenPage: (docId: string, pageId: string) => void
   onPageDragStart: (docId: string, pageId: string) => void
   onPageDragEnd: () => void
+  onTranslationProvenanceClick: (pageId: string) => void
 }
 
 function PageCellImpl({
@@ -51,10 +54,12 @@ function PageCellImpl({
   elements,
   pagesDraggable,
   visibleNumber,
+  translationProvenance,
   onSelectPage,
   onOpenPage,
   onPageDragStart,
-  onPageDragEnd
+  onPageDragEnd,
+  onTranslationProvenanceClick
 }: PageCellProps): React.JSX.Element {
   const aiActive = useAiActivePages().has(page.id)
   const aiFlash = useAiFlashPages().has(page.id)
@@ -112,6 +117,8 @@ function PageCellImpl({
         version={renderVersion}
         highlightQuery={highlightQuery}
         ocrWords={ocrWords}
+        translationProvenance={translationProvenance}
+        onTranslationProvenanceClick={() => onTranslationProvenanceClick(page.id)}
       />
       {hasAnyValue(formValues) && (
         <FormLayer

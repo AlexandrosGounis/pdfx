@@ -16,6 +16,7 @@ import { ElementsLayer } from '../elements/ElementsLayer'
 import { DrawLayer } from '../elements/DrawLayer'
 import { TypeLayer } from '../elements/TypeLayer'
 import { SelectableTextLayer } from './edit/SelectableTextLayer'
+import type { TranslationPageProvenance } from '../../app/useTranslationJob'
 
 interface FullViewPageProps {
   page: PageEntry
@@ -41,6 +42,8 @@ interface FullViewPageProps {
   onAddText: (text: string, origin: ElementPoint) => void
   onMarkText: (id: string, span: TextSpan) => void
   onUpdateText: (id: string, text: string) => void
+  translationProvenance: TranslationPageProvenance | undefined
+  onTranslationProvenanceClick: (pageId: string) => void
   resetView: () => void
   applyZoom: (nextZoom: (z: number) => number, focal?: { x: number; y: number }) => void
 }
@@ -51,6 +54,7 @@ export function FullViewPage(props: FullViewPageProps): React.JSX.Element {
   const { marks, selectTool, onMark, formValues, onField } = props
   const { elements, selectedElementId, onSelectElement, onMoveElement, onDraw } = props
   const { onAddText, onMarkText, onUpdateText } = props
+  const { translationProvenance, onTranslationProvenanceClick } = props
 
   const { active, query, matchingPageIds, getOcrWords } = useFindState()
   const highlight = active && isCurrent && matchingPageIds.has(p.id)
@@ -99,6 +103,8 @@ export function FullViewPage(props: FullViewPageProps): React.JSX.Element {
           eager={isCurrent}
           highlightQuery={highlight ? query : undefined}
           ocrWords={highlight ? getOcrWords(`${p.source.id}:${p.pageIndex}`) : undefined}
+          translationProvenance={translationProvenance}
+          onTranslationProvenanceClick={() => onTranslationProvenanceClick(p.id)}
         />
         <FormLayer
           pdf={p.source.pdf}

@@ -29,6 +29,8 @@ import { withActivity } from './ai/activity/tracker'
 import { AiActivityProvider } from './ai/activity/context'
 import { AiChatPanel } from './components/ai/AiChatPanel'
 import { createPageMutationChannel } from './translation/job'
+import { useTranslationJob } from './app/useTranslationJob'
+import { TranslationPanel } from './components/translation/TranslationPanel'
 
 const TOAST_MS = 4000
 
@@ -65,6 +67,13 @@ export default function App(): React.JSX.Element {
   )
   const aiActivity = useAiActivity()
   const { getOcrWords, ocrStatus } = searchIndex
+  const translation = useTranslationJob({
+    docs,
+    getOcrWords,
+    replacePageSources: collection.replacePageSources,
+    pageMutations,
+    onSelectPage: collection.selectPage
+  })
   const aiOcr = useMemo(() => ({ getOcrWords, ocrStatus }), [getOcrWords, ocrStatus])
   const aiCollection = useMemo(
     () => ({
@@ -391,13 +400,22 @@ export default function App(): React.JSX.Element {
             busy={busy}
             zoom={scale}
             aiOpen={aiOpen}
+            translateOpen={translation.open}
             onZoomIn={() => canvasRef.current?.zoomIn()}
             onZoomOut={() => canvasRef.current?.zoomOut()}
             onZoomReset={() => canvasRef.current?.reset()}
             onOpen={openViaDialog}
             onExportPdf={() => exportCollection('pdf')}
             onExportZip={exportZip}
-            onToggleAi={() => setAiOpen((open) => !open)}
+            onToggleAi={() => {
+              translation.closePanel()
+              setAiOpen((open) => !open)
+            }}
+            onToggleTranslate={() => {
+              setAiOpen(false)
+              if (translation.open) translation.closePanel()
+              else translation.openPanel()
+            }}
           />
 
           {find.open && (
@@ -424,6 +442,7 @@ export default function App(): React.JSX.Element {
             marks={markState.marks}
             formValues={formState.values}
             elements={elementState.elements}
+            translationProvenance={translation.provenanceByPageId}
             dragKind={drag.dragKind}
             draggingPage={drag.draggingPage}
             dropTarget={drag.dropTarget}
@@ -438,6 +457,10 @@ export default function App(): React.JSX.Element {
             onOpenPage={fullViewState.openPage}
             onPageDragStart={drag.startPageDrag}
             onPageDragEnd={drag.clearDrag}
+            onTranslationProvenanceClick={(pageId) => {
+              setAiOpen(false)
+              translation.focusIssue(pageId)
+            }}
             onAddPage={addPagesToDoc}
             onMoveDoc={collection.moveDoc}
             onRemoveDoc={collection.removeDoc}
@@ -462,6 +485,11 @@ export default function App(): React.JSX.Element {
               onMoveElement={manualMoveElement}
               onToggleTextMark={manualToggleTextMark}
               onUpdateText={manualUpdateText}
+              translationProvenance={translation.provenanceByPageId}
+              onTranslationProvenanceClick={(pageId) => {
+                setAiOpen(false)
+                translation.focusIssue(pageId)
+              }}
               onActivePageChange={fullViewState.setHiddenPageId}
               onClose={fullViewState.closeFullView}
             />
@@ -477,6 +505,8 @@ export default function App(): React.JSX.Element {
               />
             )}
           </AnimatePresence>
+
+          {translation.open && <TranslationPanel job={translation} />}
 
           {toast && <div className="toast">{toast}</div>}
         </div>

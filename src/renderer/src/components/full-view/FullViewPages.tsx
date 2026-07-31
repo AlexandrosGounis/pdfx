@@ -7,6 +7,7 @@ import type { TextSpan } from '../../elements/text-marks'
 import { FullViewPage } from './FullViewPage'
 import { useFullViewDrag } from './use-full-view-drag'
 import { useCloseGuard } from './use-close-guard'
+import type { TranslationPageProvenance } from '../../app/useTranslationJob'
 
 const NO_VALUES: FormValues = {}
 
@@ -54,6 +55,8 @@ interface FullViewPagesProps {
     pageWidth: number,
     pageHeight: number
   ) => void
+  translationProvenance: Readonly<Record<string, TranslationPageProvenance>>
+  onTranslationProvenanceClick: (pageId: string) => void
   setView: React.Dispatch<React.SetStateAction<View>>
   resetView: () => void
   applyZoom: (nextZoom: (z: number) => number, focal?: { x: number; y: number }) => void
@@ -67,6 +70,7 @@ export function FullViewPages(props: FullViewPagesProps): React.JSX.Element {
     props
   const { elements, selectedElementId, onSelectElement, onMoveElement, onDraw } = props
   const { onAddText, onMarkText, onUpdateText } = props
+  const { translationProvenance, onTranslationProvenanceClick } = props
   const { setView, resetView, applyZoom, runClose } = props
   const closeGuard = useCloseGuard(hasSelection, draggedRef, runClose)
 
@@ -121,6 +125,8 @@ export function FullViewPages(props: FullViewPagesProps): React.JSX.Element {
               onAddText={(text, origin) => onAddText(p.id, text, origin, p.width, p.height)}
               onMarkText={(id, span) => onMarkText(p.id, id, span)}
               onUpdateText={(id, text) => onUpdateText(p.id, id, text, p.width, p.height)}
+              translationProvenance={translationProvenance[p.id]}
+              onTranslationProvenanceClick={onTranslationProvenanceClick}
               resetView={resetView}
               applyZoom={applyZoom}
             />

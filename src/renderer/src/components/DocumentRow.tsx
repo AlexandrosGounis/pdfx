@@ -7,6 +7,7 @@ import { ADD_PAGE_WIDTH } from '../canvas/layout'
 import { AddPageGhost, GhostPage } from './DropGhost'
 import { PageCell } from './page-cell'
 import { useFindState } from '../search/FindContext'
+import type { TranslationPageProvenance } from '../app/useTranslationJob'
 
 interface DocumentRowProps {
   doc: DocEntry
@@ -19,11 +20,13 @@ interface DocumentRowProps {
   marks: MarkMap
   formValues: FormValuesBySource
   elements: ElementMap
+  translationProvenance: Readonly<Record<string, TranslationPageProvenance>>
   intoGhost: { index: number; width: number; height: number } | null
   onSelectPage: (docId: string, pageId: string) => void
   onOpenPage: (docId: string, pageId: string) => void
   onPageDragStart: (docId: string, pageId: string) => void
   onPageDragEnd: () => void
+  onTranslationProvenanceClick: (pageId: string) => void
   onAddPage: (docId: string) => void
 }
 
@@ -38,11 +41,13 @@ function DocumentRowImpl({
   marks,
   formValues,
   elements,
+  translationProvenance,
   intoGhost,
   onSelectPage,
   onOpenPage,
   onPageDragStart,
   onPageDragEnd,
+  onTranslationProvenanceClick,
   onAddPage
 }: DocumentRowProps): React.JSX.Element {
   const { active, query, matchingDocIds, matchingPageIds, getOcrWords } = useFindState()
@@ -79,10 +84,12 @@ function DocumentRowImpl({
         elements={elements[page.id]}
         pagesDraggable={pagesDraggable}
         visibleNumber={visible + 1}
+        translationProvenance={translationProvenance[page.id]}
         onSelectPage={onSelectPage}
         onOpenPage={onOpenPage}
         onPageDragStart={onPageDragStart}
         onPageDragEnd={onPageDragEnd}
+        onTranslationProvenanceClick={onTranslationProvenanceClick}
       />
     )
     if (!collapsed) visible++

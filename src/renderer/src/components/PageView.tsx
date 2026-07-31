@@ -3,6 +3,8 @@ import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import { BASE_RASTER, dpr, logRenderError, renderBase, renderDetail } from './page-view/raster'
 import { FindHighlight } from './find-highlight'
 import type { OcrWord } from '../ocr/types'
+import type { TranslationPageProvenance } from '../app/useTranslationJob'
+import { GuaranteeBadge } from './translation/GuaranteeBadge'
 
 interface PageViewProps {
   pdf: PDFDocumentProxy
@@ -14,6 +16,8 @@ interface PageViewProps {
   detail?: boolean
   highlightQuery?: string
   ocrWords?: OcrWord[]
+  translationProvenance?: TranslationPageProvenance
+  onTranslationProvenanceClick?: () => void
 }
 
 function PageViewImpl({
@@ -25,7 +29,9 @@ function PageViewImpl({
   eager = false,
   detail = true,
   highlightQuery,
-  ocrWords
+  ocrWords,
+  translationProvenance,
+  onTranslationProvenanceClick
 }: PageViewProps): React.JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null)
   const baseRef = useRef<HTMLCanvasElement>(null)
@@ -127,6 +133,9 @@ function PageViewImpl({
           ocrWords={ocrWords}
         />
       ) : null}
+      {translationProvenance && onTranslationProvenanceClick && (
+        <GuaranteeBadge provenance={translationProvenance} onClick={onTranslationProvenanceClick} />
+      )}
     </div>
   )
 }

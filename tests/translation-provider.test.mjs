@@ -113,7 +113,8 @@ function translator({
       { segment: 7, text: 'Conserver Acme.' }
     ]
   }),
-  sleep = async () => {}
+  sleep = async () => {},
+  onAttempt
 } = {}) {
   return {
     cache,
@@ -121,7 +122,8 @@ function translator({
       model: 'test:translation',
       cache,
       generateObject,
-      sleep
+      sleep,
+      onAttempt
     })
   }
 }
@@ -308,6 +310,32 @@ test('HTTP 429 and 5xx retry with deterministic backoff for at most three total 
     (error) => error instanceof RetryPolicyError && error.attempts === 3
   )
   assert.equal(attempts, 3)
+})
+
+test('provider attempts are reported with their page id without changing retry behavior', async () => {
+  const attempts = []
+  let calls = 0
+  const { instance } = translator({
+    generateObject: async () => {
+      calls++
+      if (calls < 3) throw apiError(503)
+      return {
+        replacements: [
+          { segment: 2, text: 'Dose RX-7 à 0,03 %.' },
+          { segment: 7, text: 'Conserver Acme.' }
+        ]
+      }
+    },
+    onAttempt: (pageId, attempt) => attempts.push({ pageId, attempt })
+  })
+
+  await instance.translatePage(plan(), 'page-1', new AbortController().signal)
+
+  assert.deepEqual(attempts, [
+    { pageId: 'page-1', attempt: 1 },
+    { pageId: 'page-1', attempt: 2 },
+    { pageId: 'page-1', attempt: 3 }
+  ])
 })
 
 test('abort, authentication and other HTTP errors never retry', async () => {

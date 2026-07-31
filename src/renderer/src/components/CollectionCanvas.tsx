@@ -12,6 +12,7 @@ import type { DocEntry } from '../types'
 import type { MarkMap } from '../edit/types'
 import type { FormValuesBySource } from '../forms/types'
 import type { ElementMap } from '../elements/types'
+import type { TranslationPageProvenance } from '../app/useTranslationJob'
 
 interface CollectionCanvasProps {
   docs: DocEntry[]
@@ -24,6 +25,7 @@ interface CollectionCanvasProps {
   marks: MarkMap
   formValues: FormValuesBySource
   elements: ElementMap
+  translationProvenance: Readonly<Record<string, TranslationPageProvenance>>
   dragKind: 'internal' | 'external' | null
   draggingPage: PageRef | null
   dropTarget: DropTarget | null
@@ -38,6 +40,7 @@ interface CollectionCanvasProps {
   onOpenPage: (docId: string, pageId: string) => void
   onPageDragStart: (docId: string, pageId: string) => void
   onPageDragEnd: () => void
+  onTranslationProvenanceClick: (pageId: string) => void
   onAddPage: (docId: string) => void
   onMoveDoc: (docId: string, direction: -1 | 1) => void
   onRemoveDoc: (docId: string) => void
@@ -99,6 +102,7 @@ export function CollectionCanvas(props: CollectionCanvasProps): React.JSX.Elemen
         marks={props.marks}
         formValues={props.formValues}
         elements={props.elements}
+        translationProvenance={props.translationProvenance}
         intoDocId={intoDocId}
         intoIndex={intoIndex}
         intoGhostWidth={ghostSize.width}
@@ -108,6 +112,7 @@ export function CollectionCanvas(props: CollectionCanvasProps): React.JSX.Elemen
         onOpenPage={props.onOpenPage}
         onPageDragStart={props.onPageDragStart}
         onPageDragEnd={props.onPageDragEnd}
+        onTranslationProvenanceClick={props.onTranslationProvenanceClick}
         onAddPage={props.onAddPage}
       />
       {dropTarget?.kind === 'between' && (
