@@ -94,7 +94,8 @@ the headless translation regression corpus before they become blocking.
 - Reserve `pdfx-manifest.json` for the generated PDFX manifest. If a source already contains an
   attachment with that name, fail closed instead of replacing or hiding user-owned content. A
   strictly validated manifest from an earlier PDFX generation may be replaced during PDFX
-  round-trip.
+  round-trip. Enforce the reservation on both the NameTree key and the FileSpec `/F` and `/UF`
+  names so aliases cannot bypass it.
 - Preserve active form values when Apply replaces a shared multi-page source with one candidate
   source per page. Keep both original and candidate source keys so Apply, Undo, and Redo all fill
   and invalidate export provenance consistently.

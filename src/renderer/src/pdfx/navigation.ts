@@ -429,6 +429,14 @@ function catalogNameEntries(context: PDFContext, root: PDFDict): CatalogNameEntr
   return entries
 }
 
+function fileSpecNames(context: PDFContext, attachment: PDFObject): string[] {
+  const fileSpec = asDict(context, attachment)
+  if (!fileSpec) return []
+  return [textValue(context, fileSpec.get(name('UF'))), textValue(context, fileSpec.get(name('F')))]
+    .filter((value): value is string => value !== null)
+    .filter((value, index, values) => values.indexOf(value) === index)
+}
+
 function isGeneratedPdfxManifest(sourceDoc: PDFDocument, attachment: PDFObject): boolean {
   if (
     sourceDoc.getTitle() === undefined ||
@@ -438,10 +446,12 @@ function isGeneratedPdfxManifest(sourceDoc: PDFDocument, attachment: PDFObject):
   }
   const context = sourceDoc.context
   const fileSpec = asDict(context, attachment)
+  const attachmentNames = fileSpecNames(context, attachment)
   if (
     !fileSpec ||
     asName(context, fileSpec.get(name('Type'))) !== 'Filespec' ||
-    textValue(context, fileSpec.get(name('UF')) ?? fileSpec.get(name('F'))) !== MANIFEST_NAME ||
+    attachmentNames.length === 0 ||
+    attachmentNames.some((attachmentName) => attachmentName !== MANIFEST_NAME) ||
     textValue(context, fileSpec.get(name('Desc'))) !== MANIFEST_DESCRIPTION
   ) {
     return false
@@ -493,10 +503,15 @@ function isGeneratedPdfxManifest(sourceDoc: PDFDocument, attachment: PDFObject):
   }
 }
 
-export function hasCatalogNameEntry(doc: PDFDocument, branchName: string, label: string): boolean {
+export function hasEmbeddedFileName(doc: PDFDocument, fileName: string): boolean {
   const names = asDict(doc.context, doc.catalog.get(name('Names')))
-  const root = names ? asDict(doc.context, names.get(name(branchName))) : undefined
-  return root ? catalogNameEntries(doc.context, root).some((entry) => entry.label === label) : false
+  const root = names ? asDict(doc.context, names.get(name('EmbeddedFiles'))) : undefined
+  return root
+    ? catalogNameEntries(doc.context, root).some(
+        (entry) =>
+          entry.label === fileName || fileSpecNames(doc.context, entry.value).includes(fileName)
+      )
+    : false
 }
 
 function objectGraphFingerprint(context: PDFContext, value: PDFObject): string {

@@ -1114,6 +1114,20 @@ test('PDFX export blocks a source attachment that uses the reserved manifest nam
     ),
     /pdfx-manifest\.json.*conflict/i
   )
+
+  const aliased = await PDFDocument.load(bytes)
+  const names = aliased.context.lookup(aliased.catalog.get(PDFName.of('Names')))
+  const embeddedFiles = aliased.context.lookup(names.get(PDFName.of('EmbeddedFiles')))
+  const entries = aliased.context.lookup(embeddedFiles.get(PDFName.of('Names')))
+  entries.set(0, PDFString.of('alias-entry'))
+  const aliasedBytes = Uint8Array.from(await aliased.save())
+  await assert.rejects(
+    buildPdfx(
+      [{ name: 'Aliased manifest collision', pages: sourceExportPages(aliasedBytes, 1) }],
+      'Aliased manifest collision'
+    ),
+    /pdfx-manifest\.json.*conflict/i
+  )
 })
 
 test('PDFX export replaces a verified manifest from an earlier PDFX generation', async () => {
