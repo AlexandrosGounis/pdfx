@@ -1,7 +1,7 @@
 import { PDFDocument } from 'pdf-lib'
 import type { PDFPage } from 'pdf-lib'
 
-import { MANIFEST_NAME, PDFX_VERSION } from './format'
+import { MANIFEST_DESCRIPTION, MANIFEST_NAME, PDFX_VERSION } from './constants'
 import { drawMarks } from './marks'
 import { drawElements, hasTextElements } from './elements'
 import { embedElementFonts } from './elements/fonts'
@@ -20,13 +20,18 @@ interface BuildContext {
   sources: Map<string, PDFDocument>
   sourceHashes: Map<string, Promise<string>>
   fonts: ElementFonts | null
+  omitGeneratedPdfxManifest: boolean
 }
 
-const createContext = (output: PDFDocument): BuildContext => ({
+const createContext = (
+  output: PDFDocument,
+  options: { omitGeneratedPdfxManifest?: boolean } = {}
+): BuildContext => ({
   output,
   sources: new Map(),
   sourceHashes: new Map(),
-  fonts: null
+  fonts: null,
+  omitGeneratedPdfxManifest: options.omitGeneratedPdfxManifest === true
 })
 
 async function elementFonts(
@@ -71,7 +76,8 @@ async function addExportPage(ctx: BuildContext, page: ExportPage): Promise<void>
     sourcePageIndex: page.pageIndex,
     sourceNavigationTrusted: page.navigationTrusted,
     candidateDoc: ctx.output,
-    candidatePageIndex: ctx.output.getPageCount() - 1
+    candidatePageIndex: ctx.output.getPageCount() - 1,
+    omitGeneratedPdfxManifest: ctx.omitGeneratedPdfxManifest
   })
   drawElements(copied, page.elements, fonts)
   drawMarks(copied, page.marks)
@@ -79,7 +85,7 @@ async function addExportPage(ctx: BuildContext, page: ExportPage): Promise<void>
 
 export async function buildPdf(pages: ExportPage[]): Promise<Uint8Array> {
   const output = await PDFDocument.create()
-  const ctx = createContext(output)
+  const ctx = createContext(output, { omitGeneratedPdfxManifest: true })
   for (const page of pages) {
     await addExportPage(ctx, page)
   }
@@ -92,7 +98,7 @@ export async function buildPdf(pages: ExportPage[]): Promise<Uint8Array> {
 export async function buildPdfx(documents: ExportDocument[], title: string): Promise<Uint8Array> {
   const output = await PDFDocument.create()
   const manifest: PdfxManifest = { pdfx: PDFX_VERSION, title, documents: [] }
-  const ctx = createContext(output)
+  const ctx = createContext(output, { omitGeneratedPdfxManifest: true })
 
   for (const doc of documents) {
     if (doc.pages.length === 0) continue
@@ -110,7 +116,7 @@ export async function buildPdfx(documents: ExportDocument[], title: string): Pro
   }
   await output.attach(new TextEncoder().encode(JSON.stringify(manifest, null, 2)), MANIFEST_NAME, {
     mimeType: 'application/json',
-    description: 'PDFX manifest describing the documents in this collection',
+    description: MANIFEST_DESCRIPTION,
     creationDate: new Date(),
     modificationDate: new Date()
   })

@@ -1,11 +1,10 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import type { Mark } from '../edit/types'
 import type { PageElement } from '../elements/types'
+import { MANIFEST_NAME } from './constants'
 
 export { buildPdf, buildPdfx } from './build'
-
-export const MANIFEST_NAME = 'pdfx-manifest.json'
-export const PDFX_VERSION = '1.0'
+export { MANIFEST_NAME, PDFX_VERSION } from './constants'
 
 export interface PdfxManifestDocument {
   name: string

@@ -1116,6 +1116,77 @@ test('PDFX export blocks a source attachment that uses the reserved manifest nam
   )
 })
 
+test('PDFX export replaces a verified manifest from an earlier PDFX generation', async () => {
+  const source = await PDFDocument.create()
+  source.addPage([120, 120])
+  const sourceBytes = Uint8Array.from(await source.save())
+  const firstPdfx = await buildPdfx(
+    [{ name: 'First document', pages: sourceExportPages(sourceBytes, 1, 'first-pdfx') }],
+    'First collection'
+  )
+  const secondPdfx = await buildPdfx(
+    [{ name: 'Second document', pages: sourceExportPages(firstPdfx, 1, 'second-pdfx') }],
+    'Second collection'
+  )
+
+  const loaded = await loadSource(secondPdfx)
+  try {
+    const attachments = await loaded.source.pdf.getAttachments()
+    assert.deepEqual(Object.keys(attachments ?? {}), ['pdfx-manifest.json'])
+    const manifest = JSON.parse(new TextDecoder().decode(attachments['pdfx-manifest.json'].content))
+    assert.equal(manifest.title, 'Second collection')
+    assert.deepEqual(manifest.documents, [{ name: 'Second document', pages: 1 }])
+  } finally {
+    await loaded.source.pdf.destroy()
+  }
+
+  const plainPdf = await buildPdf(sourceExportPages(firstPdfx, 1, 'pdfx-to-plain-pdf'))
+  const loadedPlainPdf = await loadSource(plainPdf)
+  try {
+    const attachments = await loadedPlainPdf.source.pdf.getAttachments()
+    assert.equal(attachments?.['pdfx-manifest.json'], undefined)
+  } finally {
+    await loadedPlainPdf.source.pdf.destroy()
+  }
+})
+
+test('document-level JavaScript name trees are not propagated to PDF or PDFX exports', async () => {
+  const source = await PDFDocument.create()
+  source.addPage([120, 120])
+  source.catalog.set(
+    PDFName.of('Names'),
+    source.context.obj({
+      JavaScript: {
+        Names: [
+          PDFString.of('startup'),
+          {
+            S: 'JavaScript',
+            JS: PDFString.of('app.alert("not exported")')
+          }
+        ]
+      }
+    })
+  )
+  const bytes = Uint8Array.from(await source.save())
+  const exports = [
+    await buildPdf(sourceExportPages(bytes, 1, 'javascript-pdf')),
+    await buildPdfx(
+      [{ name: 'JavaScript source', pages: sourceExportPages(bytes, 1, 'javascript-pdfx') }],
+      'JavaScript source'
+    )
+  ]
+
+  for (const exportedBytes of exports) {
+    const exported = await PDFDocument.load(exportedBytes)
+    const names = exported.context.lookup(exported.catalog.get(PDFName.of('Names')))
+    assert.equal(
+      names instanceof PDFDict && names.has(PDFName.of('JavaScript')),
+      false,
+      'active JavaScript NameTree must not be propagated'
+    )
+  }
+})
+
 test('conflicting named destinations fail closed during document assembly', async () => {
   const sources = []
   for (let index = 0; index < 2; index++) {
@@ -1216,6 +1287,107 @@ test('redaction fails closed before raster fallback can remove interactive navig
     )
   } finally {
     await disposeFixture(fixture)
+  }
+})
+
+test('page-level additional GoTo actions survive QA and remap to exported pages', async () => {
+  const { doc, font, page } = await documentWithFixtureFont([360, 160])
+  page.drawText('Page action source', { x: 24, y: 90, size: 18, font })
+  const targetPage = doc.addPage([360, 160])
+  targetPage.drawText('Page action target', { x: 24, y: 90, size: 18, font })
+  page.node.set(
+    PDFName.of('AA'),
+    doc.context.obj({
+      O: {
+        S: 'GoTo',
+        D: [targetPage.ref, 'Fit']
+      }
+    })
+  )
+  const bytes = Uint8Array.from(await doc.save())
+  const { source, sizes } = await loadSource(bytes)
+  const [entry] = pagesFromSource(source, sizes, [0])
+  const segments = await extractPageSegments(entry)
+  const response = responseFor(segments)
+
+  try {
+    const candidate = await buildPageCandidate({
+      pageId: entry.id,
+      entry,
+      segments,
+      response
+    })
+    assert.equal(await isCandidateEligible(candidate), true, JSON.stringify(candidate.issues))
+
+    const candidateDocument = await PDFDocument.load(candidate.bytes)
+    const candidatePage = candidateDocument.getPage(0)
+    const candidateActions = candidateDocument.context.lookup(
+      candidatePage.node.get(PDFName.of('AA'))
+    )
+    const openAction = candidateDocument.context.lookup(candidateActions.get(PDFName.of('O')))
+    assert.ok(
+      candidateDocument.context.lookup(
+        openAction.get(PDFName.of('PDFxDestinationProvenance'))
+      ) instanceof PDFDict,
+      'page action destination provenance'
+    )
+
+    const changed = await mutatePdf(candidate.bytes, (changedDocument) => {
+      const changedPage = changedDocument.getPage(0)
+      const actions = changedDocument.context.lookup(changedPage.node.get(PDFName.of('AA')))
+      const action = changedDocument.context.lookup(actions.get(PDFName.of('O')))
+      action.set(PDFName.of('D'), changedDocument.context.obj([changedPage.ref, PDFName.of('Fit')]))
+    })
+    const validation = await validatePageCandidate({
+      pageId: entry.id,
+      entry,
+      segments,
+      response,
+      candidateBytes: changed,
+      diagnostics: {
+        minimumScale: 1,
+        fallbackSegments: [],
+        unresolvedSegments: []
+      }
+    })
+    assert.equal(await isCandidateEligible(validation), false)
+    assert.ok(
+      validation.issues.some(
+        (issue) =>
+          issue.severity === 'blocking' &&
+          issue.code === 'page-geometry' &&
+          /annotation|page action/i.test(issue.message)
+      ),
+      JSON.stringify(validation.issues)
+    )
+
+    const exportedBytes = await buildPdf([
+      {
+        kind: 'source',
+        bytes: candidate.bytes,
+        sourceKey: 'page-aa-candidate',
+        pageIndex: 0,
+        navigationTrusted: true
+      },
+      {
+        kind: 'source',
+        bytes,
+        sourceKey: 'page-aa-target',
+        pageIndex: 1
+      }
+    ])
+    const exported = await PDFDocument.load(exportedBytes)
+    const exportedActions = exported.context.lookup(exported.getPage(0).node.get(PDFName.of('AA')))
+    const exportedOpenAction = exported.context.lookup(exportedActions.get(PDFName.of('O')))
+    const destination = exported.context.lookup(exportedOpenAction.get(PDFName.of('D')))
+    assert.ok(destination instanceof PDFArray)
+    assert.equal(destination.get(0).toString(), exported.getPage(1).ref.toString())
+    assert.equal(
+      Buffer.from(exportedBytes).toString('latin1').includes('/PDFxDestinationProvenance'),
+      false
+    )
+  } finally {
+    await source.pdf.destroy()
   }
 })
 

@@ -83,12 +83,18 @@ the headless translation regression corpus before they become blocking.
 - Preserve every legacy and NameTree destination whose target page is exported, including names
   not referenced by a page annotation. Merge destination trees with other catalog name branches
   and block contradictory definitions instead of choosing one silently.
+- Preserve only explicitly allowlisted non-destination catalog name branches. Existing embedded
+  files may survive export, but active branches such as document-level JavaScript must not.
 - Normalize an annotation `/P` association to the copied page-tree node. A detached dictionary
   that only resembles a page must never compare equal to the actual containing page.
 - Never rasterize away annotations, page actions, or named destinations as an export fallback.
   If surgical redaction cannot preserve an interactive page, fail closed before writing output.
+- Compare, attest, and remap page-level additional actions as well as annotation actions. A
+  cross-page `/GoTo` under page `/AA` must never pass QA with a detached target.
 - Reserve `pdfx-manifest.json` for the generated PDFX manifest. If a source already contains an
-  attachment with that name, fail closed instead of replacing or hiding user-owned content.
+  attachment with that name, fail closed instead of replacing or hiding user-owned content. A
+  strictly validated manifest from an earlier PDFX generation may be replaced during PDFX
+  round-trip.
 - Preserve active form values when Apply replaces a shared multi-page source with one candidate
   source per page. Keep both original and candidate source keys so Apply, Undo, and Redo all fill
   and invalidate export provenance consistently.

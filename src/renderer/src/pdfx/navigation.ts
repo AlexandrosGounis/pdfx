@@ -10,15 +10,18 @@ import {
   PDFObjectCopier,
   PDFRawStream,
   PDFRef,
-  PDFString
+  PDFString,
+  decodePDFRawStream
 } from 'pdf-lib'
 import type { PDFContext, PDFObject, PDFPage } from 'pdf-lib'
 import { sha256 } from '../translation/hash'
+import { MANIFEST_DESCRIPTION, MANIFEST_NAME, PDFX_VERSION } from './constants'
 import { asArray, asDict, asName, asNumber, resolve } from './redact/lookup'
 
 const name = PDFName.of.bind(PDFName)
 const PAGE_PROVENANCE = name('PDFxPageProvenance')
 const DESTINATION_PROVENANCE = name('PDFxDestinationProvenance')
+const PRESERVED_CATALOG_NAME_BRANCHES = new Set(['EmbeddedFiles'])
 
 export type DestinationTailValue =
   | null
@@ -426,6 +429,70 @@ function catalogNameEntries(context: PDFContext, root: PDFDict): CatalogNameEntr
   return entries
 }
 
+function isGeneratedPdfxManifest(sourceDoc: PDFDocument, attachment: PDFObject): boolean {
+  if (
+    sourceDoc.getTitle() === undefined ||
+    !sourceDoc.getKeywords()?.split(/\s+/u).includes('PDFX')
+  ) {
+    return false
+  }
+  const context = sourceDoc.context
+  const fileSpec = asDict(context, attachment)
+  if (
+    !fileSpec ||
+    asName(context, fileSpec.get(name('Type'))) !== 'Filespec' ||
+    textValue(context, fileSpec.get(name('UF')) ?? fileSpec.get(name('F'))) !== MANIFEST_NAME ||
+    textValue(context, fileSpec.get(name('Desc'))) !== MANIFEST_DESCRIPTION
+  ) {
+    return false
+  }
+  const embeddedFiles = asDict(context, fileSpec.get(name('EF')))
+  const stream = embeddedFiles
+    ? resolve(context, embeddedFiles.get(name('UF')) ?? embeddedFiles.get(name('F')))
+    : undefined
+  if (
+    !(stream instanceof PDFRawStream) ||
+    asName(context, stream.dict.get(name('Type'))) !== 'EmbeddedFile' ||
+    asName(context, stream.dict.get(name('Subtype'))) !== 'application/json'
+  ) {
+    return false
+  }
+
+  try {
+    const bytes = decodePDFRawStream(stream).decode()
+    if (bytes.length > 1024 * 1024) return false
+    const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return false
+    const record = manifest as Record<string, unknown>
+    if (
+      JSON.stringify(Object.keys(record).sort()) !==
+        JSON.stringify(['documents', 'pdfx', 'title']) ||
+      record.pdfx !== PDFX_VERSION ||
+      record.title !== sourceDoc.getTitle() ||
+      !Array.isArray(record.documents)
+    ) {
+      return false
+    }
+    let pages = 0
+    for (const document of record.documents) {
+      if (!document || typeof document !== 'object' || Array.isArray(document)) return false
+      const item = document as Record<string, unknown>
+      if (
+        JSON.stringify(Object.keys(item).sort()) !== JSON.stringify(['name', 'pages']) ||
+        typeof item.name !== 'string' ||
+        !Number.isInteger(item.pages) ||
+        (item.pages as number) <= 0
+      ) {
+        return false
+      }
+      pages += item.pages as number
+    }
+    return pages === sourceDoc.getPageCount()
+  } catch {
+    return false
+  }
+}
+
 export function hasCatalogNameEntry(doc: PDFDocument, branchName: string, label: string): boolean {
   const names = asDict(doc.context, doc.catalog.get(name('Names')))
   const root = names ? asDict(doc.context, names.get(name(branchName))) : undefined
@@ -478,7 +545,11 @@ function objectGraphFingerprint(context: PDFContext, value: PDFObject): string {
   return JSON.stringify(visit(value))
 }
 
-function preserveCatalogNameBranches(sourceDoc: PDFDocument, candidateDoc: PDFDocument): void {
+function preserveCatalogNameBranches(
+  sourceDoc: PDFDocument,
+  candidateDoc: PDFDocument,
+  omitGeneratedPdfxManifest: boolean
+): void {
   const sourceNames = asDict(sourceDoc.context, sourceDoc.catalog.get(name('Names')))
   if (!sourceNames) return
   const candidateNames =
@@ -487,7 +558,9 @@ function preserveCatalogNameBranches(sourceDoc: PDFDocument, candidateDoc: PDFDo
   const copier = PDFObjectCopier.for(sourceDoc.context, candidateDoc.context)
 
   for (const [branchName, sourceValue] of sourceNames.entries()) {
-    if (branchName.decodeText() === 'Dests') continue
+    const decodedBranchName = branchName.decodeText()
+    if (decodedBranchName === 'Dests') continue
+    if (!PRESERVED_CATALOG_NAME_BRANCHES.has(decodedBranchName)) continue
     const sourceRoot = asDict(sourceDoc.context, sourceValue)
     const candidateRoot = asDict(candidateDoc.context, candidateNames.get(branchName))
     if (!sourceRoot) {
@@ -504,8 +577,17 @@ function preserveCatalogNameBranches(sourceDoc: PDFDocument, candidateDoc: PDFDo
       continue
     }
 
-    const sourceEntries = catalogNameEntries(sourceDoc.context, sourceRoot)
-    if (sourceEntries.length === 0) {
+    const allSourceEntries = catalogNameEntries(sourceDoc.context, sourceRoot)
+    const sourceEntries = allSourceEntries.filter(
+      (entry) =>
+        !(
+          omitGeneratedPdfxManifest &&
+          decodedBranchName === 'EmbeddedFiles' &&
+          entry.label === MANIFEST_NAME &&
+          isGeneratedPdfxManifest(sourceDoc, entry.value)
+        )
+    )
+    if (allSourceEntries.length === 0) {
       const copied = copier.copy(sourceValue)
       const existing = candidateNames.get(branchName)
       if (
@@ -518,6 +600,7 @@ function preserveCatalogNameBranches(sourceDoc: PDFDocument, candidateDoc: PDFDo
       candidateNames.set(branchName, copied)
       continue
     }
+    if (sourceEntries.length === 0) continue
 
     const merged = new Map<string, { value: PDFObject; fingerprint: string }>()
     if (candidateRoot) {
@@ -670,6 +753,16 @@ export function semanticDestination(
     } catch (error) {
       if (provenance.pageIndex === currentPage.pageIndex) throw error
       // A one-page candidate cannot resolve a genuine cross-page target until document export.
+      actual = null
+    }
+    if (
+      actual &&
+      provenance.pageIndex !== currentPage.pageIndex &&
+      actual.pageIndex === currentPage.pageIndex &&
+      actual.destinationName === null
+    ) {
+      // pdf-lib can copy a cross-page target as a detached Page dictionary that resembles the
+      // current page. Its attested raw graph is unchanged, so defer that direct target to export.
       actual = null
     }
     if (actual) {
@@ -875,6 +968,7 @@ export async function preserveCandidateNavigation(input: {
   sourceNavigationTrusted?: boolean
   candidateDoc: PDFDocument
   candidatePageIndex?: number
+  omitGeneratedPdfxManifest?: boolean
 }): Promise<void> {
   const sourcePage = input.sourceDoc.getPage(input.sourcePageIndex)
   const candidatePage = input.candidateDoc.getPage(input.candidatePageIndex ?? 0)
@@ -968,6 +1062,17 @@ export async function preserveCandidateNavigation(input: {
       seenActions
     )
   }
+  pairedAdditionalActions(
+    input.sourceDoc,
+    sourcePage.node.get(name('AA')),
+    input.candidateDoc,
+    candidatePage.node.get(name('AA')),
+    currentPage,
+    pages,
+    named,
+    sourceNavigationTrusted,
+    seenActions
+  )
 
   const registrations: NamedDestinationRegistration[] = []
   for (const definition of namedDestinationDefinitions(input.sourceDoc)) {
@@ -989,7 +1094,11 @@ export async function preserveCandidateNavigation(input: {
       }
     })
   }
-  preserveCatalogNameBranches(input.sourceDoc, input.candidateDoc)
+  preserveCatalogNameBranches(
+    input.sourceDoc,
+    input.candidateDoc,
+    input.omitGeneratedPdfxManifest === true
+  )
   registerNamedDestinations(input.candidateDoc, candidatePage, registrations)
 }
 
@@ -1123,8 +1232,8 @@ export function remapExportNavigation(doc: PDFDocument): void {
     const currentPage = readPageProvenance(context, page)
     if (!currentPage) continue
     const annotations = page.node.Annots()
+    const seenActions = new Set<PDFDict>()
     if (annotations) {
-      const seenActions = new Set<PDFDict>()
       for (let index = 0; index < annotations.size(); index++) {
         const annotation = asDict(context, annotations.get(index))
         if (!annotation) continue
@@ -1150,6 +1259,14 @@ export function remapExportNavigation(doc: PDFDocument): void {
         )
       }
     }
+    remapAdditionalActions(
+      context,
+      page.node.get(name('AA')),
+      page,
+      currentPage,
+      targets,
+      seenActions
+    )
     page.node.delete(PAGE_PROVENANCE)
   }
   stripPrivateNavigationMarkers(doc)

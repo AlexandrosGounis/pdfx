@@ -256,7 +256,11 @@ async function readPageAnnotations(
     trustPageProvenance: boolean
     expectedPageProvenance?: PageProvenance
   }
-): Promise<{ annotations: NormalizedValue[]; pageProvenance: PageProvenance }> {
+): Promise<{
+  annotations: NormalizedValue[]
+  pageAdditionalActions: NormalizedValue
+  pageProvenance: PageProvenance
+}> {
   const doc = await PDFDocument.load(bytes, { ignoreEncryption: true })
   const pages = doc.getPages()
   const page = pages[pageIndex]
@@ -265,9 +269,10 @@ async function readPageAnnotations(
     ? readPageProvenance(doc.context, page)
     : null
   const annotations = page.node.Annots()
-  if (!annotations || annotations.size() === 0) {
+  if ((!annotations || annotations.size() === 0) && !page.node.has(name('AA'))) {
     return {
       annotations: [],
+      pageAdditionalActions: null,
       pageProvenance: embeddedPageProvenance ?? options.fallbackPageProvenance
     }
   }
@@ -282,39 +287,47 @@ async function readPageAnnotations(
   ) {
     throw new Error('Candidate page provenance differs from its source')
   }
+  const normalizationState = (): NormalizationState => ({
+    doc,
+    context: doc.context,
+    pageByRef: new Map(
+      pages.map((candidate, candidatePageIndex) => [candidate.ref.toString(), candidatePageIndex])
+    ),
+    currentPageIndex: pageIndex,
+    currentPageProvenance: pageProvenance,
+    trustDestinationProvenance: options.trustPageProvenance,
+    currentPage: page.node,
+    seen: new Map(),
+    nodes: 0
+  })
+  const pageAdditionalActions = normalizeAdditionalActions(
+    normalizationState(),
+    page.node.get(name('AA')),
+    0
+  )
+  if (!annotations || annotations.size() === 0) {
+    return {
+      annotations: [],
+      pageAdditionalActions,
+      pageProvenance
+    }
+  }
   const normalized: NormalizedValue[] = []
   for (let index = 0; index < annotations.size(); index++) {
     const annotation = asDict(doc.context, annotations.get(index))
     if (!annotation) throw new Error('Unreadable annotation dictionary')
-    normalized.push(
-      normalizeAnnotation(
-        {
-          doc,
-          context: doc.context,
-          pageByRef: new Map(
-            pages.map((candidate, pageIndex) => [candidate.ref.toString(), pageIndex])
-          ),
-          currentPageIndex: pageIndex,
-          currentPageProvenance: pageProvenance,
-          trustDestinationProvenance: options.trustPageProvenance,
-          currentPage: page.node,
-          seen: new Map(),
-          nodes: 0
-        },
-        annotation
-      )
-    )
+    normalized.push(normalizeAnnotation(normalizationState(), annotation))
   }
   const sorted = normalized.sort((left, right) => {
     const a = JSON.stringify(left)
     const b = JSON.stringify(right)
     return a < b ? -1 : a > b ? 1 : 0
   })
-  return { annotations: sorted, pageProvenance }
+  return { annotations: sorted, pageAdditionalActions, pageProvenance }
 }
 
 /**
- * Returns a blocking-reader message when candidate annotations no longer match the source.
+ * Returns a blocking-reader message when candidate annotations or page actions no longer match.
  * Indirect object numbers and copied page refs are normalized structurally. Unknown, cyclic,
  * oversized, or unreadable semantic payloads fail closed instead of collapsing to equality.
  */
@@ -335,8 +348,19 @@ export async function annotationIntegrityMessage(
       trustPageProvenance: true,
       expectedPageProvenance: source.pageProvenance
     })
-    if (JSON.stringify(source.annotations) === JSON.stringify(candidate.annotations)) return null
-    return `Annotation structure changed (source count ${source.annotations.length}, candidate count ${candidate.annotations.length})`
+    if (
+      JSON.stringify({
+        annotations: source.annotations,
+        pageAdditionalActions: source.pageAdditionalActions
+      }) ===
+      JSON.stringify({
+        annotations: candidate.annotations,
+        pageAdditionalActions: candidate.pageAdditionalActions
+      })
+    ) {
+      return null
+    }
+    return `Annotation or page action structure changed (source annotation count ${source.annotations.length}, candidate annotation count ${candidate.annotations.length})`
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return `Annotation structure is unreadable: ${message}`
