@@ -77,8 +77,9 @@ the headless translation regression corpus before they become blocking.
   candidate may carry the runtime navigation capability, and every final document must strip it.
 - Freeze that navigation capability with the exact preflight source hash, page index, and revision
   so durable source reloads cannot silently downgrade a second translation pass.
-- Attest the raw destination object as well as its semantic target. A provenance-marked
-  cross-page link may defer remapping, but a changed or detached raw target must still block QA.
+- Attest the raw destination graph as well as its semantic target, including the object behind an
+  unchanged indirect reference. A provenance-marked cross-page link may defer remapping, but a
+  changed or detached raw target must still block QA.
 - Preserve every legacy and NameTree destination whose target page is exported, including names
   not referenced by a page annotation. Merge destination trees with other catalog name branches
   and block contradictory definitions instead of choosing one silently.
@@ -86,6 +87,8 @@ the headless translation regression corpus before they become blocking.
   that only resembles a page must never compare equal to the actual containing page.
 - Never rasterize away annotations, page actions, or named destinations as an export fallback.
   If surgical redaction cannot preserve an interactive page, fail closed before writing output.
+- Reserve `pdfx-manifest.json` for the generated PDFX manifest. If a source already contains an
+  attachment with that name, fail closed instead of replacing or hiding user-owned content.
 - Preserve active form values when Apply replaces a shared multi-page source with one candidate
   source per page. Keep both original and candidate source keys so Apply, Undo, and Redo all fill
   and invalidate export provenance consistently.

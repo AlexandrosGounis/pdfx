@@ -855,6 +855,20 @@ test('annotation QA blocks forged lineage and changed raw cross-page destination
           })
         )
         annotation.set(PDFName.of('Dest'), doc.context.obj([detachedPage, PDFName.of('Fit')]))
+      },
+      async (doc) => {
+        const annotation = doc.context.lookup(doc.getPage(0).node.Annots().get(0))
+        const destination = doc.context.lookup(annotation.get(PDFName.of('Dest')))
+        assert.ok(destination instanceof PDFArray)
+        const target = destination.get(0)
+        assert.ok(target instanceof PDFRef)
+        doc.context.assign(
+          target,
+          doc.context.obj({
+            Type: 'Page',
+            MediaBox: [0, 0, 1, 1]
+          })
+        )
       }
     ]
 
@@ -1081,6 +1095,25 @@ test('final documents preserve legacy and NameTree named-destination registries'
       await loadedPdfx.source.pdf.destroy()
     }
   }
+})
+
+test('PDFX export blocks a source attachment that uses the reserved manifest name', async () => {
+  const source = await PDFDocument.create()
+  source.addPage([120, 120])
+  await source.attach(
+    new TextEncoder().encode('user-owned existing manifest name'),
+    'pdfx-manifest.json',
+    { mimeType: 'application/json' }
+  )
+  const bytes = Uint8Array.from(await source.save())
+
+  await assert.rejects(
+    buildPdfx(
+      [{ name: 'Reserved manifest collision', pages: sourceExportPages(bytes, 1) }],
+      'Reserved manifest collision'
+    ),
+    /pdfx-manifest\.json.*conflict/i
+  )
 })
 
 test('conflicting named destinations fail closed during document assembly', async () => {

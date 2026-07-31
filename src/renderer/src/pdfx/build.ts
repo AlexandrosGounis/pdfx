@@ -7,7 +7,11 @@ import { drawElements, hasTextElements } from './elements'
 import { embedElementFonts } from './elements/fonts'
 import type { ElementFonts } from './elements/fonts'
 import { registerAcroForm } from './form-fields'
-import { preserveCandidateNavigation, remapExportNavigation } from './navigation'
+import {
+  hasCatalogNameEntry,
+  preserveCandidateNavigation,
+  remapExportNavigation
+} from './navigation'
 import type { ExportDocument, ExportPage, PdfxManifest, RasterExportPage } from './format'
 import { sha256 } from '../translation/hash'
 
@@ -101,6 +105,9 @@ export async function buildPdfx(documents: ExportDocument[], title: string): Pro
   remapExportNavigation(output)
   await registerAcroForm(output)
 
+  if (hasCatalogNameEntry(output, 'EmbeddedFiles', MANIFEST_NAME)) {
+    throw new Error(`${MANIFEST_NAME} conflicts with an existing source attachment`)
+  }
   await output.attach(new TextEncoder().encode(JSON.stringify(manifest, null, 2)), MANIFEST_NAME, {
     mimeType: 'application/json',
     description: 'PDFX manifest describing the documents in this collection',

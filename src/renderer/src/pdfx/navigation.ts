@@ -75,14 +75,128 @@ const textValue = (context: PDFContext, value: PDFObject | undefined): string | 
   return null
 }
 
+const DESTINATION_FINGERPRINT_MAX_DEPTH = 64
+const DESTINATION_FINGERPRINT_MAX_NODES = 2048
+const PAGE_DESTINATION_KEYS = [
+  'Type',
+  'Parent',
+  'MediaBox',
+  'CropBox',
+  'BleedBox',
+  'TrimBox',
+  'ArtBox',
+  'Rotate',
+  'Annots',
+  'PDFxPageProvenance'
+] as const
+
 function destinationFingerprint(context: PDFContext, value: PDFObject | undefined): string {
-  const resolved = resolve(context, value)
-  return JSON.stringify({
-    rawType: value?.constructor.name ?? null,
-    raw: value?.toString() ?? null,
-    resolvedType: resolved?.constructor.name ?? null,
-    resolved: resolved?.toString() ?? null
-  })
+  const references = new Map<string, number>()
+  const objects = new Map<PDFObject, number>()
+  let nodes = 0
+
+  const reserve = (): number => {
+    nodes += 1
+    if (nodes > DESTINATION_FINGERPRINT_MAX_NODES) {
+      throw new Error('Destination graph exceeds the fingerprint node limit')
+    }
+    return nodes
+  }
+  const rawValue = (candidate: PDFObject | undefined): unknown =>
+    candidate
+      ? {
+          type: candidate.constructor.name,
+          value: candidate.toString()
+        }
+      : null
+  const visit = (candidate: PDFObject | undefined, depth: number): unknown => {
+    if (depth > DESTINATION_FINGERPRINT_MAX_DEPTH) {
+      throw new Error('Destination graph exceeds the fingerprint depth limit')
+    }
+    if (!candidate) return null
+    if (candidate instanceof PDFRef) {
+      const reference = candidate.toString()
+      const previous = references.get(reference)
+      if (previous !== undefined) return { reference, cycle: previous }
+      const id = reserve()
+      references.set(reference, id)
+      return {
+        id,
+        reference,
+        target: visit(context.lookup(candidate), depth + 1)
+      }
+    }
+    if (
+      candidate instanceof PDFBool ||
+      candidate instanceof PDFNumber ||
+      candidate instanceof PDFName ||
+      candidate instanceof PDFString ||
+      candidate instanceof PDFHexString
+    ) {
+      reserve()
+      return rawValue(candidate)
+    }
+    if (candidate === PDFNull) {
+      reserve()
+      return null
+    }
+    const previous = objects.get(candidate)
+    if (previous !== undefined) return { cycle: previous }
+    const id = reserve()
+    objects.set(candidate, id)
+    if (candidate instanceof PDFArray) {
+      return {
+        id,
+        array: Array.from({ length: candidate.size() }, (_, index) =>
+          visit(candidate.get(index), depth + 1)
+        )
+      }
+    }
+    if (candidate instanceof PDFRawStream) {
+      const contents = candidate.getContents()
+      if (contents.length > 4096) {
+        throw new Error('Destination stream exceeds the fingerprint byte limit')
+      }
+      return {
+        id,
+        stream: Array.from(contents),
+        dictionary: visit(candidate.dict, depth + 1)
+      }
+    }
+    if (candidate instanceof PDFDict) {
+      const pageLike =
+        asName(context, candidate.get(name('Type'))) === 'Page' ||
+        PAGE_DESTINATION_KEYS.some((key) => key !== 'Type' && candidate.has(name(key)))
+      if (pageLike) {
+        return {
+          id,
+          page: PAGE_DESTINATION_KEYS.map((key) => [
+            key,
+            key === 'Parent' || key === 'Annots'
+              ? rawValue(candidate.get(name(key)))
+              : visit(candidate.get(name(key)), depth + 1)
+          ])
+        }
+      }
+      return {
+        id,
+        dictionary: [...candidate.entries()]
+          .filter(([key]) => {
+            const decoded = key.decodeText()
+            return decoded !== 'PDFxDestinationProvenance' && decoded !== 'PDFxPageProvenance'
+          })
+          .map(([key, nested]) => [key.decodeText(), nested] as const)
+          .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+          .map(([key, nested]) => [key, visit(nested, depth + 1)])
+      }
+    }
+    return {
+      id,
+      value: rawValue(candidate)
+    }
+  }
+
+  return JSON.stringify(visit(value, 0))
 }
 
 function provenanceDict(context: PDFContext, value: PDFObject | undefined): PDFDict | undefined {
@@ -310,6 +424,12 @@ function catalogNameEntries(context: PDFContext, root: PDFDict): CatalogNameEntr
     }
   }
   return entries
+}
+
+export function hasCatalogNameEntry(doc: PDFDocument, branchName: string, label: string): boolean {
+  const names = asDict(doc.context, doc.catalog.get(name('Names')))
+  const root = names ? asDict(doc.context, names.get(name(branchName))) : undefined
+  return root ? catalogNameEntries(doc.context, root).some((entry) => entry.label === label) : false
 }
 
 function objectGraphFingerprint(context: PDFContext, value: PDFObject): string {
