@@ -6,6 +6,7 @@ import { markupToPdf } from './markup'
 import { OpenedFile, IMPORTABLE, readFiles, expandDropPaths } from './file-intake'
 import { clipboardFilePaths } from './clipboard'
 import { readResource } from './resource'
+import { createTranslationJobExpiryScheduler } from './translation-job-expiry-scheduler'
 import { createTranslationJobStore, type TranslationArtifactKind } from './translation-job-store'
 import { getMainWindow, setRendererReady, sendOpenPaths } from './window'
 import type { TranslationJobManifest } from '../renderer/src/translation/types'
@@ -16,14 +17,16 @@ export function registerIpc(getPending: () => string[], clearPending: () => void
   const translationJobs = createTranslationJobStore(
     join(app.getPath('userData'), 'translation-jobs')
   )
-  void translationJobs.purgeExpired().catch((error: unknown) => {
-    console.error('Failed to purge expired translation jobs', error)
-  })
+  const translationJobExpiry = createTranslationJobExpiryScheduler(translationJobs)
+  translationJobExpiry.start()
+  app.once('will-quit', () => translationJobExpiry.stop())
 
   ipcMain.handle(
     'translation-job:write-manifest',
-    (_event, manifest: TranslationJobManifest): Promise<void> =>
-      translationJobs.writeManifest(manifest)
+    async (_event, manifest: TranslationJobManifest): Promise<void> => {
+      await translationJobs.writeManifest(manifest)
+      translationJobExpiry.refresh()
+    }
   )
   ipcMain.handle(
     'translation-job:read-manifest',
@@ -53,10 +56,10 @@ export function registerIpc(getPending: () => string[], clearPending: () => void
     'translation-job:list-recoverable',
     (): Promise<TranslationJobManifest[]> => translationJobs.listRecoverable()
   )
-  ipcMain.handle(
-    'translation-job:delete',
-    (_event, jobId: string): Promise<void> => translationJobs.delete(jobId)
-  )
+  ipcMain.handle('translation-job:delete', async (_event, jobId: string): Promise<void> => {
+    await translationJobs.delete(jobId)
+    translationJobExpiry.refresh()
+  })
 
   ipcMain.handle('pdfx:renderer-ready', async () => {
     setRendererReady(true)

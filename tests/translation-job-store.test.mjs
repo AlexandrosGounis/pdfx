@@ -34,6 +34,14 @@ async function temporaryRoot() {
   return root
 }
 
+async function waitUntil(predicate) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (await predicate()) return
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.fail('condition was not reached')
+}
+
 function manifestAt(jobId, createdAt = '2026-07-30T09:00:00Z') {
   return makeManifest({
     jobId,
@@ -140,6 +148,127 @@ test('purgeExpired deletes jobs 24 hours after createdAt', async () => {
   assert.equal(await store.readManifest(expiredManifest.jobId), null)
   assert.equal(await store.readArtifact(expiredManifest.jobId, sourceHash, 'source.pdf'), null)
   assert.deepEqual(await store.listRecoverable(), [])
+})
+
+test('the main scheduler deletes an expired idle job without store activity after its deadline', async () => {
+  const { createTranslationJobExpiryScheduler } = await server.ssrLoadModule(
+    '/src/main/translation-job-expiry-scheduler.ts'
+  )
+  const root = await temporaryRoot()
+  const manifest = manifestAt('77777777-8888-4999-8aaa-bbbbbbbbbbbb')
+  let currentTime = new Date('2026-07-30T09:00:00Z')
+  const store = createTranslationJobStore(root, () => currentTime)
+  await store.writeManifest(manifest)
+  await store.writeArtifact(manifest.jobId, 'c'.repeat(64), new Uint8Array([1, 2, 3]), 'source.pdf')
+
+  let scheduled = null
+  const scheduler = createTranslationJobExpiryScheduler(store, {
+    now: () => currentTime.getTime(),
+    setTimer(callback, delay) {
+      const timer = { callback, delay }
+      scheduled = timer
+      return timer
+    },
+    clearTimer(timer) {
+      if (scheduled === timer) scheduled = null
+    },
+    logger: {
+      error() {
+        assert.fail('the idle expiry sweep must not log an error')
+      }
+    }
+  })
+
+  scheduler.start()
+  await waitUntil(() => scheduled !== null)
+  assert.equal(scheduled.delay, 24 * 60 * 60 * 1000)
+
+  currentTime = new Date(manifest.expiresAt)
+  const expiryTimer = scheduled
+  scheduled = null
+  expiryTimer.callback()
+
+  const jobDirectory = path.join(root, manifest.jobId)
+  await waitUntil(async () => {
+    try {
+      await fs.access(jobDirectory)
+      return false
+    } catch (error) {
+      if (error?.code === 'ENOENT') return true
+      throw error
+    }
+  })
+  assert.equal(scheduled, null)
+  scheduler.stop()
+})
+
+test('the expiry scheduler logs failures, retries, and never overlaps sweeps', async () => {
+  const { createTranslationJobExpiryScheduler } = await server.ssrLoadModule(
+    '/src/main/translation-job-expiry-scheduler.ts'
+  )
+  let currentTime = Date.parse('2026-07-30T09:00:00Z')
+  let calls = 0
+  let active = 0
+  let maximumActive = 0
+  let releaseSecondSweep
+  const secondSweepGate = new Promise((resolve) => {
+    releaseSecondSweep = resolve
+  })
+  const store = {
+    async purgeExpired() {
+      calls++
+      active++
+      maximumActive = Math.max(maximumActive, active)
+      try {
+        if (calls === 1) throw new Error('forced sweep failure')
+        if (calls === 2) await secondSweepGate
+        return null
+      } finally {
+        active--
+      }
+    }
+  }
+  let scheduled = null
+  const errors = []
+  const scheduler = createTranslationJobExpiryScheduler(store, {
+    now: () => currentTime,
+    setTimer(callback, delay) {
+      const timer = { callback, delay }
+      scheduled = timer
+      return timer
+    },
+    clearTimer(timer) {
+      if (scheduled === timer) scheduled = null
+    },
+    logger: {
+      error(message, error) {
+        errors.push({ message, error })
+      }
+    }
+  })
+
+  scheduler.start()
+  await waitUntil(() => scheduled !== null)
+  assert.equal(scheduled.delay, 60_000)
+  assert.equal(errors.length, 1)
+  assert.match(errors[0].message, /purge expired translation jobs/i)
+  assert.match(errors[0].error.message, /forced sweep failure/)
+
+  currentTime += 60_000
+  const retryTimer = scheduled
+  scheduled = null
+  retryTimer.callback()
+  await waitUntil(() => calls === 2)
+  scheduler.refresh()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(calls, 2)
+  assert.equal(maximumActive, 1)
+
+  releaseSecondSweep()
+  await waitUntil(() => calls === 3 && active === 0)
+  assert.equal(maximumActive, 1)
+  assert.equal(scheduled, null)
+  scheduler.stop()
 })
 
 test('the store rejects a new manifest whose creation date is in the future', async () => {

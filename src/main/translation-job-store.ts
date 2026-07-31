@@ -26,7 +26,7 @@ export interface TranslationJobStore {
   ): Promise<Uint8Array | null>
   listRecoverable(): Promise<TranslationJobManifest[]>
   delete(jobId: string): Promise<void>
-  purgeExpired(): Promise<void>
+  purgeExpired(): Promise<number | null>
 }
 
 const IDENTIFIER = /^[a-f0-9-]{16,64}$/
@@ -613,7 +613,8 @@ export function createTranslationJobStore(
       .sort()
   }
 
-  async function purgeExpired(): Promise<void> {
+  async function purgeExpired(): Promise<number | null> {
+    let nextExpiryAt: number | null = null
     for (const jobId of await jobIds()) {
       await serialize(jobId, async () => {
         let manifest
@@ -635,11 +636,16 @@ export function createTranslationJobStore(
           manifest.exportHash
         ) {
           await deleteJobFiles(jobId)
-        } else if (TERMINAL_STATES.has(manifest.state)) {
-          await removeArtifacts(jobId)
+        } else {
+          const expiresAt = Date.parse(manifest.expiresAt)
+          nextExpiryAt = nextExpiryAt === null ? expiresAt : Math.min(nextExpiryAt, expiresAt)
+          if (TERMINAL_STATES.has(manifest.state)) {
+            await removeArtifacts(jobId)
+          }
         }
       })
     }
+    return nextExpiryAt
   }
 
   async function listRecoverable(): Promise<TranslationJobManifest[]> {

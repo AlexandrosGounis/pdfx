@@ -24,8 +24,12 @@ the headless translation regression corpus before they become blocking.
   anchors or merging independent layout lanes.
 - Keep small adjacent citations and footnote markers attached to the translated run. Preserve
   their superscript baseline and move them after the translated text.
+- Keep structured citation runs unchanged, including their text and style, and re-anchor them
+  after the translated run instead of translating or flattening them into surrounding prose.
 - Resolve the resources actually referenced by Form XObjects. Do not assume that every
   overlapping form contains removable text.
+- Resolve font resources recursively through nested Form XObjects. A font inherited or referenced
+  below the page resource dictionary must remain discoverable for extraction and rewriting.
 - Redact surgically: remove the target text while preserving form artwork, decorations,
   backgrounds, photographs, and original colours.
 - Keep a rewritten PDF editable and translatable again. Font aliases and text state created by a
@@ -35,6 +39,13 @@ the headless translation regression corpus before they become blocking.
 - Resume interrupted translation only from hash-attested artifacts on durable storage. A fresh
   store, runner, plan, runtime page mapping, and candidate builder must not call the provider
   again for pages whose response and candidate were persisted before the interruption.
+- Persist each complete provider response in a job-scoped cache addressed by its request hash
+  before returning it to the runner. A restart after that durable write but before the manifest
+  records `requestHash` and `responseHash` must recover the hash-validated response without a
+  second provider call.
+- Actively enforce the 24-hour staging deadline while the main process remains open and idle.
+  Schedule the next exact `expiresAt`; a purge failure must be logged and retried without
+  overlapping sweeps.
 - Bind structural QA to an immutable export snapshot. Any later page edit, addition, removal,
   duplication, mapping loss, or reordering must remove an aggregate `pdfStructure: passed`
   claim.
@@ -48,6 +59,8 @@ the headless translation regression corpus before they become blocking.
   after the sidecar succeeds.
 - Treat PDF-only success honestly. A sidecar or finalization failure after PDF write must retain
   the lightweight manifest for retry or expiry and must not claim provenance was finalized.
+- Compare annotations and links during QA, including their counts, targets, page associations, and
+  rectangles. A visually similar page is not equivalent if its interactive navigation changed.
 
 ## Required workflow for every reported defect
 

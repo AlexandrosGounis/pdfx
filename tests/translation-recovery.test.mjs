@@ -17,6 +17,7 @@ let buildPageCandidate
 let buildPdfx
 let canonicalizeJson
 let captureTranslationExportSnapshot
+let createDurableTranslationResponseCache
 let createPageTranslator
 let createTranslationJobStore
 let extractPageSegments
@@ -84,9 +85,8 @@ before(async () => {
     '/src/renderer/src/translation/hash.ts'
   ))
   ;({ makeManifest } = await server.ssrLoadModule('/src/renderer/src/translation/types.ts'))
-  ;({ matchRecoverableTranslationJob } = await server.ssrLoadModule(
-    '/src/renderer/src/app/useTranslationJob.ts'
-  ))
+  ;({ createDurableTranslationResponseCache, matchRecoverableTranslationJob } =
+    await server.ssrLoadModule('/src/renderer/src/app/useTranslationJob.ts'))
   ;({ replacePageSourcesAtomically } = await server.ssrLoadModule(
     '/src/renderer/src/app/useCollection.ts'
   ))
@@ -685,6 +685,90 @@ test('a forced restart after durable page 2 resumes with one provider call for p
     resumed.pages.map(({ state }) => state),
     ['candidate-ready', 'candidate-ready', 'candidate-ready']
   )
+})
+
+test('a provider response survives process loss before its manifest hash mapping is persisted', async () => {
+  const root = await temporaryRoot()
+  const jobId = '12345678-abcd-4abc-8def-123456789abc'
+  const sourceHash = 'a'.repeat(64)
+  const incoming = makeManifest({
+    jobId,
+    sourceHash,
+    targetLanguage: 'fr',
+    pageIds: ['page-1'],
+    provider: 'mock',
+    model: 'mock',
+    now: new Date('2026-07-30T09:00:00Z')
+  })
+  const plan = recoveryPlan(sourceHash, ['page-1'])
+  const firstStore = createTranslationJobStore(root, () => new Date('2026-07-30T09:05:00Z'))
+  await firstStore.writeManifest(incoming)
+
+  const cacheArtifacts = (store) => ({
+    writeArtifact(jobId, hash, kind, bytes) {
+      return store.writeArtifact(jobId, hash, bytes, kind)
+    },
+    readArtifact(jobId, hash, kind) {
+      return store.readArtifact(jobId, hash, kind)
+    }
+  })
+  const durableCache = createDurableTranslationResponseCache(
+    jobId,
+    () => incoming,
+    cacheArtifacts(firstStore)
+  )
+  let providerCalls = 0
+  const firstTranslator = createPageTranslator({
+    model: 'mock:translation',
+    cache: {
+      read: (requestHash) => durableCache.read(requestHash),
+      async write(requestHash, responseHash, bytes) {
+        await durableCache.write(requestHash, responseHash, bytes)
+        throw new Error('forced process loss after durable cache write')
+      }
+    },
+    generateObject: async () => {
+      providerCalls++
+      return { replacements: [{ segment: 0, text: 'Réponse durable' }] }
+    },
+    sleep: async () => {}
+  })
+
+  await assert.rejects(
+    firstTranslator.translatePage(plan, 'page-1', firstTranslator.signal),
+    /forced process loss after durable cache write/
+  )
+
+  const restartedStore = createTranslationJobStore(root, () => new Date('2026-07-30T09:06:00Z'))
+  const unmapped = await restartedStore.readManifest(jobId)
+  assert.equal(unmapped.pages[0].requestHash, undefined)
+  assert.equal(unmapped.pages[0].responseHash, undefined)
+
+  const restartedCache = createDurableTranslationResponseCache(
+    jobId,
+    () => unmapped,
+    cacheArtifacts(restartedStore)
+  )
+  const restartedTranslator = createPageTranslator({
+    model: 'mock:translation',
+    cache: restartedCache,
+    generateObject: async () => {
+      providerCalls++
+      return { replacements: [{ segment: 0, text: 'Second provider call' }] }
+    },
+    sleep: async () => {}
+  })
+
+  const recovered = await restartedTranslator.translatePage(
+    plan,
+    'page-1',
+    restartedTranslator.signal
+  )
+
+  assert.equal(providerCalls, 1)
+  assert.deepEqual(recovered.replacements, [{ segment: 0, text: 'Réponse durable' }])
+  assert.match(recovered.requestHash, /^[a-f0-9]{64}$/)
+  assert.match(recovered.responseHash, /^[a-f0-9]{64}$/)
 })
 
 test(

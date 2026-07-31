@@ -21,7 +21,11 @@ import {
   buildTranslationDocumentPlan,
   type TranslationDocumentPlan
 } from '../translation/preflight'
-import { createPageTranslator, type CachedTranslationResponse } from '../translation/provider'
+import {
+  createPageTranslator,
+  type CachedTranslationResponse,
+  type TranslationResponseCache
+} from '../translation/provider'
 import { makeManifest, type TranslationJobManifest } from '../translation/types'
 import { loadSource } from '../pdfx/source'
 import type { OcrWord } from '../ocr/types'
@@ -398,6 +402,53 @@ export async function validatedResponseCacheEntry(
 ): Promise<CachedTranslationResponse | null> {
   if (!bytes || (await sha256(bytes)) !== responseHash) return null
   return { requestHash, responseHash, bytes }
+}
+
+interface TranslationResponseArtifactStore {
+  writeArtifact(
+    jobId: string,
+    hash: string,
+    kind: 'response.json',
+    bytes: Uint8Array
+  ): Promise<void>
+  readArtifact(jobId: string, hash: string, kind: 'response.json'): Promise<Uint8Array | null>
+}
+
+const SHA256_HASH = /^[a-f0-9]{64}$/
+
+export function createDurableTranslationResponseCache(
+  jobId: string,
+  currentManifest: () => TranslationJobManifest | null,
+  artifacts: TranslationResponseArtifactStore
+): TranslationResponseCache {
+  return {
+    async read(requestHash) {
+      if (!SHA256_HASH.test(requestHash)) return null
+      const durableBytes = await artifacts.readArtifact(jobId, requestHash, 'response.json')
+      if (durableBytes) {
+        const responseHash = await sha256(durableBytes)
+        return validatedResponseCacheEntry(requestHash, responseHash, durableBytes)
+      }
+
+      const current = currentManifest()
+      if (!current || current.jobId !== jobId) return null
+      const page = current.pages.find(
+        (candidate) => candidate.requestHash === requestHash && candidate.responseHash !== undefined
+      )
+      if (!page?.responseHash) return null
+      const bytes = await artifacts.readArtifact(jobId, page.responseHash, 'response.json')
+      return validatedResponseCacheEntry(requestHash, page.responseHash, bytes)
+    },
+    async write(requestHash, responseHash, bytes) {
+      if (!SHA256_HASH.test(requestHash) || !SHA256_HASH.test(responseHash)) {
+        throw new Error('Invalid translation cache hash')
+      }
+      if (!(await validatedResponseCacheEntry(requestHash, responseHash, bytes))) {
+        throw new Error('Translation cache response hash does not attest response bytes')
+      }
+      await artifacts.writeArtifact(jobId, requestHash, 'response.json', bytes)
+    }
+  }
 }
 
 export function translationPageRows(
@@ -931,27 +982,11 @@ export function useTranslationJob(options: UseTranslationJobOptions): Translatio
       const model = createAiModel(config)
       const translator = createPageTranslator({
         model,
-        cache: {
-          async read(requestHash) {
-            const current = manifestRef.current
-            if (!current || current.jobId !== jobId) return null
-            const page = current.pages.find(
-              (candidate) =>
-                candidate.requestHash === requestHash && candidate.responseHash !== undefined
-            )
-            if (!page?.responseHash) return null
-            const bytes = await translationJobStore.readArtifact(
-              jobId,
-              page.responseHash,
-              'response.json'
-            )
-            return validatedResponseCacheEntry(requestHash, page.responseHash, bytes)
-          },
-          write(requestHash, responseHash, bytes) {
-            void requestHash
-            return translationJobStore.writeArtifact(jobId, responseHash, 'response.json', bytes)
-          }
-        },
+        cache: createDurableTranslationResponseCache(
+          jobId,
+          () => manifestRef.current,
+          translationJobStore
+        ),
         onAttempt(pageId) {
           if (!mountedRef.current) return
           setAttempts((current) => ({
