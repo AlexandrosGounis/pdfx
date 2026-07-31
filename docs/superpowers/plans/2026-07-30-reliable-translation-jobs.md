@@ -115,7 +115,7 @@ test('the regression corpus names every known translation failure class', async 
 
 - [ ] **Step 2: Run the focused test and verify the red state**
 
-Run: `node --test tests/translation-regression-corpus.test.mjs`  
+Run: `node --test tests/translation-regression-corpus.test.mjs`
 Expected: FAIL with `Cannot find module './helpers/translation-fixtures.mjs'`.
 
 - [ ] **Step 3: Build fixtures from pdf-lib primitives**
@@ -155,7 +155,7 @@ against failing and corrected corpus outputs before becoming blocking.
 
 - [ ] **Step 6: Verify and commit**
 
-Run: `yarn test`  
+Run: `yarn test`
 Expected: all existing tests plus the corpus test pass.
 
 ```bash
@@ -206,7 +206,7 @@ test('a job manifest separates structural checks from linguistic review', async 
 
 - [ ] **Step 2: Run the focused test**
 
-Run: `node --test tests/translation-manifest.test.mjs`  
+Run: `node --test tests/translation-manifest.test.mjs`
 Expected: FAIL because `translation/types.ts` does not exist.
 
 - [ ] **Step 3: Add exact contracts**
@@ -355,7 +355,7 @@ test('the job store survives recreation and purges expired jobs', async () => {
 
 - [ ] **Step 2: Run the test and verify failure**
 
-Run: `node --test tests/translation-job-store.test.mjs`  
+Run: `node --test tests/translation-job-store.test.mjs`
 Expected: FAIL because `createTranslationJobStore` is undefined.
 
 - [ ] **Step 3: Implement permission-restricted local storage**
