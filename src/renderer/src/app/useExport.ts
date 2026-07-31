@@ -260,6 +260,12 @@ export function useExport(
     if (!path) return
     setBusy(true)
     try {
+      const orderedRuntimePageIds = docs.flatMap((doc) => doc.pages.map((page) => page.id))
+      const translationCapture = translationExport?.captureForExport(
+        orderedRuntimePageIds,
+        runtimePageIdsModifiedByExport(docs, marks, formValues, elements)
+      ) ?? { kind: 'ordinary' as const }
+      assertTranslationExportCaptureWritable(translationCapture)
       const filled = await fillDocSources(docs, formValues)
       const entries: Record<string, Uint8Array> = {}
       const used = new Set<string>()
@@ -270,15 +276,40 @@ export function useExport(
         used.add(filename)
         entries[filename] = await buildPdf(await preparePages(doc, filled))
       }
-      const saved = await window.api.writeFile(path, zipSync(entries))
-      flash(`Saved ${saved}`)
+      const saved = await saveCapturedTranslationExport({
+        capture: translationCapture,
+        path,
+        bytes: zipSync(entries),
+        writeFile: (target, payload) => window.api.writeFile(target, payload),
+        validate: (snapshot) => translationExport?.validateExport(snapshot),
+        finalize: (snapshot, exportHash) => {
+          if (!translationExport) {
+            throw new Error('Translation export binding is unavailable.')
+          }
+          return translationExport.finalizeExport(snapshot, exportHash)
+        }
+      })
+      if (saved.kind === 'translated') {
+        flash(`Saved ${saved.savedName}; translation report ${saved.reportName}`)
+      } else {
+        flash(`Saved ${saved.savedName}`)
+      }
     } catch (error) {
       console.error('Export failed', error)
-      flash('Export failed')
+      if (error instanceof TranslationExportBlockedError) {
+        flash(error.message)
+      } else if (error instanceof TranslationExportProvenanceError) {
+        const reportName = error.reportPath.split(/[\\/]/).pop() ?? 'translation report'
+        flash(
+          `Saved ${error.savedName}, but translation provenance was not finalized. Retry export; expected report ${reportName}`
+        )
+      } else {
+        flash('Export failed')
+      }
     } finally {
       setBusy(false)
     }
-  }, [docs, preparePages, formValues, flash, setBusy])
+  }, [docs, marks, preparePages, formValues, elements, flash, setBusy, translationExport])
 
   return { exportCollection, exportZip }
 }

@@ -7,6 +7,8 @@ import path from 'node:path'
 import { after, before, test } from 'node:test'
 import { createCanvas, DOMMatrix, ImageData, Path2D } from '@napi-rs/canvas'
 import 'pdfjs-dist/legacy/build/pdf.mjs'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 import { buildTranslationFixture } from './helpers/translation-fixtures.mjs'
 
@@ -26,6 +28,7 @@ let saveCapturedTranslationExport
 let saveTranslatedExport
 let runtimePageIdsModifiedByExport
 let toExportPage
+let useExport
 let TranslationExportProvenanceError
 let TranslationExportBlockedError
 
@@ -72,6 +75,7 @@ before(async () => {
     runtimePageIdsModifiedByExport,
     saveCapturedTranslationExport,
     saveTranslatedExport,
+    useExport,
     TranslationExportBlockedError,
     TranslationExportProvenanceError
   } = await server.ssrLoadModule('/src/renderer/src/app/useExport.ts'))
@@ -99,6 +103,51 @@ async function temporaryRoot() {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'pdfx-export-report-'))
   roots.push(root)
   return root
+}
+
+async function zipExportDoc() {
+  const bytes = Uint8Array.from(await buildTranslationFixture('second-pass-editability'))
+  const loaded = await loadSource(bytes)
+  openedSources.push(loaded.source)
+  return [
+    {
+      id: 'zip-doc',
+      name: 'Translated document',
+      pages: [
+        {
+          id: 'runtime-page',
+          source: loaded.source,
+          pageIndex: 0,
+          width: loaded.sizes[0].width,
+          height: loaded.sizes[0].height
+        }
+      ]
+    }
+  ]
+}
+
+function zipTranslationSnapshot() {
+  return captureTranslationExportSnapshot({
+    manifest: appliedManifest({
+      sourceHash: 'a'.repeat(64),
+      candidateHash: 'b'.repeat(64)
+    }),
+    runtimePageIds: { 'durable-page': 'runtime-page' },
+    modifiedAfterCheck: new Set(),
+    orderedRuntimePageIds: ['runtime-page']
+  })
+}
+
+function mountZipExporter({ docs, setBusy = () => undefined, flash, translationExport }) {
+  let exportZip
+
+  function Harness() {
+    ;({ exportZip } = useExport(docs, {}, {}, {}, setBusy, flash, translationExport))
+    return null
+  }
+
+  renderToStaticMarkup(createElement(Harness))
+  return () => exportZip()
 }
 
 function hashBytes(bytes) {
@@ -448,6 +497,175 @@ test('a blocked translation capture performs zero file writes', async () => {
 
   assert.equal(writes, 0)
   assert.equal(finalized, false)
+})
+
+test('ZIP export captures translation lineage and writes no bytes when blocked', async () => {
+  const docs = await zipExportDoc()
+  const previousWindow = globalThis.window
+  const previousConsoleError = console.error
+  let exportZip
+  let captures = 0
+  let writes = 0
+  const flashes = []
+
+  globalThis.window = {
+    api: {
+      async chooseSavePath() {
+        return '/tmp/must-not-exist.zip'
+      },
+      async writeFile() {
+        writes += 1
+        return 'must-not-exist.zip'
+      }
+    }
+  }
+  console.error = () => undefined
+
+  try {
+    exportZip = mountZipExporter({
+      docs,
+      flash: (message) => flashes.push(message),
+      translationExport: {
+        captureForExport(orderedRuntimePageIds, modifiedRuntimePageIds) {
+          captures += 1
+          assert.deepEqual(orderedRuntimePageIds, ['runtime-page'])
+          assert.deepEqual(modifiedRuntimePageIds, [])
+          return {
+            kind: 'blocked',
+            reason: 'Applied provenance is still being recorded.'
+          }
+        },
+        validateExport() {
+          throw new Error('blocked ZIP must not validate')
+        },
+        async finalizeExport() {
+          throw new Error('blocked ZIP must not finalize')
+        }
+      }
+    })
+    await exportZip()
+  } finally {
+    console.error = previousConsoleError
+    globalThis.window = previousWindow
+  }
+
+  assert.deepEqual({ captures, writes }, { captures: 1, writes: 0 })
+  assert.match(flashes.at(-1), /still being recorded/)
+})
+
+test('translated ZIP writes its archive and sidecar before finalizing provenance', async () => {
+  const docs = await zipExportDoc()
+  const snapshot = zipTranslationSnapshot()
+  const previousWindow = globalThis.window
+  const targetPath = '/tmp/translated.zip'
+  const writes = []
+  const busy = []
+  const flashes = []
+  let captures = 0
+  let validations = 0
+  let finalized
+
+  globalThis.window = {
+    api: {
+      async chooseSavePath() {
+        return targetPath
+      },
+      async writeFile(target, bytes) {
+        writes.push({ target, bytes })
+        return path.basename(target)
+      }
+    }
+  }
+
+  try {
+    const exportZip = mountZipExporter({
+      docs,
+      setBusy: (value) => busy.push(value),
+      flash: (message) => flashes.push(message),
+      translationExport: {
+        captureForExport() {
+          captures += 1
+          return { kind: 'translated', snapshot }
+        },
+        validateExport(captured) {
+          validations += 1
+          assert.equal(captured, snapshot)
+        },
+        async finalizeExport(captured, exportHash) {
+          finalized = { captured, exportHash }
+        }
+      }
+    })
+    await exportZip()
+  } finally {
+    globalThis.window = previousWindow
+  }
+
+  assert.equal(captures, 1)
+  assert.equal(writes.length, 2)
+  assert.equal(writes[0].target, targetPath)
+  const exportHash = hashBytes(writes[0].bytes)
+  assert.equal(writes[1].target, `${targetPath}.translation-${exportHash}.json`)
+  assert.equal(JSON.parse(new TextDecoder().decode(writes[1].bytes)).exportHash, exportHash)
+  assert.equal(validations, 2)
+  assert.deepEqual(finalized, { captured: snapshot, exportHash })
+  assert.deepEqual(busy, [true, false])
+  assert.match(flashes.at(-1), /Saved translated\.zip; translation report/)
+})
+
+test('a translated ZIP sidecar failure reports the saved archive and never finalizes', async () => {
+  const docs = await zipExportDoc()
+  const snapshot = zipTranslationSnapshot()
+  const previousWindow = globalThis.window
+  const previousConsoleError = console.error
+  const targetPath = '/tmp/translated.zip'
+  const writes = []
+  const flashes = []
+  let finalized = false
+
+  globalThis.window = {
+    api: {
+      async chooseSavePath() {
+        return targetPath
+      },
+      async writeFile(target, bytes) {
+        writes.push({ target, bytes })
+        if (writes.length === 2) throw new Error('sidecar disk full')
+        return path.basename(target)
+      }
+    }
+  }
+  console.error = () => undefined
+
+  try {
+    const exportZip = mountZipExporter({
+      docs,
+      flash: (message) => flashes.push(message),
+      translationExport: {
+        captureForExport() {
+          return { kind: 'translated', snapshot }
+        },
+        validateExport() {},
+        async finalizeExport() {
+          finalized = true
+        }
+      }
+    })
+    await exportZip()
+  } finally {
+    console.error = previousConsoleError
+    globalThis.window = previousWindow
+  }
+
+  assert.equal(writes.length, 2)
+  assert.equal(writes[0].target, targetPath)
+  assert.match(writes[1].target, /^\/tmp\/translated\.zip\.translation-[a-f0-9]{64}\.json$/)
+  assert.equal(finalized, false)
+  assert.match(
+    flashes.at(-1),
+    /Saved translated\.zip, but translation provenance was not finalized/
+  )
+  assert.doesNotMatch(flashes.at(-1), /^Export failed$/)
 })
 
 test('a PDF write failure creates no report and never finalizes provenance', async () => {
