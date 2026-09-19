@@ -1,4 +1,4 @@
-import type { FeatureModule, HeaderAction } from './types'
+import type { AiProviderModule, FeatureModule, HeaderAction } from './types'
 
 const modules: FeatureModule[] = []
 
@@ -8,4 +8,9 @@ export function registerFeatureModules(next: FeatureModule[]): void {
 
 export function registeredHeaderActions(): HeaderAction[] {
   return modules.flatMap((module) => module.headerActions ?? [])
+}
+
+/** The first registered AI provider wins; `undefined` keeps the built-in setup. */
+export function registeredAiProvider(): AiProviderModule | undefined {
+  return modules.find((module) => module.aiProvider)?.aiProvider
 }

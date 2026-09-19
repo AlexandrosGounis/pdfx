@@ -4,7 +4,7 @@ import type { ModelMessage } from 'ai'
 import type { DocBridge } from './doc-bridge'
 import { buildAiTools, TOOL_LABELS } from './tools'
 import type { AiTools } from './tools'
-import { createAiModel, resolveAiConfig, PROVIDER_KEY_VARS } from './provider'
+import { createAiModel, resolveAiConfig } from './provider'
 import type { AiConfig } from './provider'
 import { SYSTEM_PROMPT } from './system-prompt'
 import { buildWorkspaceContext } from './workspace'
@@ -19,10 +19,10 @@ export interface AiChatMessage {
 
 const MAX_STEPS = 12
 
-const noKeyHint = (config: AiConfig): string =>
-  config.provider === 'mock'
-    ? ''
-    : `No ${config.provider} API key found. Set ${PROVIDER_KEY_VARS[config.provider]} in .dev.vars at the project root, then restart the dev server (values are read at startup).`
+const UNAVAILABLE_FALLBACK = 'The AI assistant is not available right now.'
+
+const unavailableHint = (config: AiConfig): string =>
+  config.unavailableReason ?? UNAVAILABLE_FALLBACK
 
 const message = (
   role: AiChatMessage['role'],
@@ -58,7 +58,7 @@ export function useAiChat(bridge: DocBridge) {
 
       const config = resolveAiConfig()
       if (!config.ready) {
-        setMessages((prev) => [...prev, message('assistant', noKeyHint(config))])
+        setMessages((prev) => [...prev, message('assistant', unavailableHint(config))])
         return
       }
 
