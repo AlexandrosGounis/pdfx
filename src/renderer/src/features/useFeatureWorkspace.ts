@@ -1,0 +1,31 @@
+import { useEffect, useMemo, useRef } from 'react'
+import { registeredWorkspaceModules } from './registry'
+import type { WorkspaceBridge } from './types'
+
+/**
+ * Hands registered workspace modules a stable bridge whose methods always see
+ * the latest app state, and tells them when the collection changed.
+ */
+export function useFeatureWorkspace(bridge: WorkspaceBridge, changeKeys: unknown[]): void {
+  const latest = useRef(bridge)
+  latest.current = bridge
+
+  const stable = useMemo<WorkspaceBridge>(
+    () => ({
+      snapshotPdfx: (title) => latest.current.snapshotPdfx(title),
+      addFiles: (files) => latest.current.addFiles(files),
+      listDocuments: () => latest.current.listDocuments()
+    }),
+    []
+  )
+
+  useEffect(() => {
+    const cleanups = registeredWorkspaceModules().map((module) => module.onReady?.(stable))
+    return () => cleanups.forEach((cleanup) => cleanup?.())
+  }, [stable])
+
+  const changeSignal = useMemo(() => ({}), changeKeys) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    for (const module of registeredWorkspaceModules()) module.onChange?.(stable)
+  }, [stable, changeSignal])
+}

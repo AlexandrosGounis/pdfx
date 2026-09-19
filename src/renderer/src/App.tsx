@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { DocEntry } from './types'
+import type { WorkspaceDocument } from './features/types'
 import { AnimatePresence } from 'framer-motion'
 import { computeLayout } from './canvas/layout'
 import { Toolbar } from './components/Toolbar'
@@ -29,8 +31,15 @@ import { useAiActivity } from './ai/activity/useAiActivity'
 import { withActivity } from './ai/activity/tracker'
 import { AiActivityProvider } from './ai/activity/context'
 import { AiChatPanel } from './components/ai/AiChatPanel'
+import { useFeatureWorkspace } from './features/useFeatureWorkspace'
 
 const TOAST_MS = 4000
+
+const workspaceDocument = (doc: DocEntry): WorkspaceDocument => ({
+  id: doc.id,
+  name: doc.name,
+  pages: doc.pages.length
+})
 
 export default function App(): React.JSX.Element {
   const [busy, setBusy] = useState(false)
@@ -90,7 +99,7 @@ export default function App(): React.JSX.Element {
     [find.active, find.matchedQuery, find.result, searchIndex.getOcrWords]
   )
 
-  const { exportCollection, exportZip } = useExport(
+  const { exportCollection, exportZip, snapshotPdfx } = useExport(
     docs,
     markState.marks,
     formState.values,
@@ -102,6 +111,10 @@ export default function App(): React.JSX.Element {
     collection,
     setBusy,
     flash
+  )
+  useFeatureWorkspace(
+    { snapshotPdfx, addFiles, listDocuments: () => docs.map(workspaceDocument) },
+    [docs, markState.marks, elementState.elements, formState.values]
   )
   const { handlePaste } = usePaste(collection, addFiles, setBusy, flash)
 

@@ -31,6 +31,18 @@ export function useExport(
     [marks, elements]
   )
 
+  /** The whole collection as one PDFX file — what "Export PDFX" writes, without the dialog. */
+  const snapshotPdfx = useCallback(
+    async (title: string) => {
+      const filled = await fillDocSources(docs, formValues)
+      const documents = await Promise.all(
+        docs.map(async (doc) => ({ name: doc.name, pages: await preparePages(doc, filled) }))
+      )
+      return buildPdfx(documents, title)
+    },
+    [docs, preparePages, formValues]
+  )
+
   const exportCollection = useCallback(
     async (kind: 'pdfx' | 'pdf') => {
       if (docs.length === 0) {
@@ -45,11 +57,7 @@ export function useExport(
       setBusy(true)
       try {
         const filename = path.split(/[\\/]/).pop() ?? `untitled.${kind}`
-        const filled = await fillDocSources(docs, formValues)
-        const documents = await Promise.all(
-          docs.map(async (doc) => ({ name: doc.name, pages: await preparePages(doc, filled) }))
-        )
-        const bytes = await buildPdfx(documents, stripExtension(filename).replace(/\.pdf$/i, ''))
+        const bytes = await snapshotPdfx(stripExtension(filename).replace(/\.pdf$/i, ''))
         const saved = await window.api.writeFile(path, bytes)
         flash(`Saved ${saved}`)
       } catch (error) {
@@ -59,7 +67,7 @@ export function useExport(
         setBusy(false)
       }
     },
-    [docs, preparePages, formValues, flash, setBusy]
+    [docs, snapshotPdfx, flash, setBusy]
   )
 
   const exportZip = useCallback(async () => {
@@ -91,5 +99,5 @@ export function useExport(
     }
   }, [docs, preparePages, formValues, flash, setBusy])
 
-  return { exportCollection, exportZip }
+  return { exportCollection, exportZip, snapshotPdfx }
 }
