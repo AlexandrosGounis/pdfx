@@ -80,6 +80,7 @@ export function FullViewPage(props: FullViewPageProps): React.JSX.Element {
     <div className="full-slide">
       <div
         className="full-page"
+        data-page-id={p.id}
         style={style}
         onDoubleClick={
           isCurrent && interactive

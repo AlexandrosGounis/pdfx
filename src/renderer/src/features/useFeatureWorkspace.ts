@@ -14,7 +14,13 @@ export function useFeatureWorkspace(bridge: WorkspaceBridge, changeKeys: unknown
     () => ({
       snapshotPdfx: (title) => latest.current.snapshotPdfx(title),
       addFiles: (files) => latest.current.addFiles(files),
-      listDocuments: () => latest.current.listDocuments()
+      listDocuments: () => latest.current.listDocuments(),
+      readLayout: () => latest.current.readLayout(),
+      arrangePages: (layout) => latest.current.arrangePages(layout),
+      replaceFiles: (files) => latest.current.replaceFiles(files),
+      readAnnotations: () => latest.current.readAnnotations(),
+      showAnnotations: (annotations) => latest.current.showAnnotations(annotations),
+      readPageSources: () => latest.current.readPageSources()
     }),
     []
   )

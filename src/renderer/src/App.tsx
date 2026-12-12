@@ -32,6 +32,8 @@ import { withActivity } from './ai/activity/tracker'
 import { AiActivityProvider } from './ai/activity/context'
 import { AiChatPanel } from './components/ai/AiChatPanel'
 import { useFeatureWorkspace } from './features/useFeatureWorkspace'
+import { useWorkspaceLayout } from './features/useWorkspaceLayout'
+import { useWorkspaceAnnotations } from './features/useWorkspaceAnnotations'
 
 const TOAST_MS = 4000
 
@@ -112,8 +114,16 @@ export default function App(): React.JSX.Element {
     setBusy,
     flash
   )
+  const layoutBridge = useWorkspaceLayout(collection)
+  const annotationBridge = useWorkspaceAnnotations(collection, markState, elementState, formState)
   useFeatureWorkspace(
-    { snapshotPdfx, addFiles, listDocuments: () => docs.map(workspaceDocument) },
+    {
+      snapshotPdfx,
+      addFiles,
+      listDocuments: () => docs.map(workspaceDocument),
+      ...layoutBridge,
+      ...annotationBridge
+    },
     [docs, markState.marks, elementState.elements, formState.values]
   )
   const { handlePaste } = usePaste(collection, addFiles, setBusy, flash)

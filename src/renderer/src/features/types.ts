@@ -1,7 +1,10 @@
-import type { ReactNode } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 import type { LanguageModel } from 'ai'
 import type { AiConfig } from '../ai/provider'
 import type { IncomingFile } from '../app/types'
+import type { MarkMap } from '../edit/types'
+import type { ElementMap } from '../elements/types'
+import type { FormValuesBySource } from '../forms/types'
 
 export interface HeaderAction {
   id: string
@@ -9,6 +12,8 @@ export interface HeaderAction {
   title?: string
   icon?: ReactNode
   onTrigger: () => void
+  /** Wraps the rendered button, e.g. in a menu trigger. Receives the button element. */
+  render?: (button: ReactElement) => ReactNode
 }
 
 /**
@@ -27,6 +32,18 @@ export interface WorkspaceDocument {
   pages: number
 }
 
+export interface WorkspaceLayoutDocument {
+  id: string
+  name: string
+  pageIds: string[]
+}
+
+export interface WorkspaceAnnotations {
+  marks: MarkMap
+  elements: ElementMap
+  formValues: FormValuesBySource
+}
+
 /** What a module may do with the open collection; methods always act on the current state. */
 export interface WorkspaceBridge {
   /** The whole collection as one PDFX file, exactly as "Export PDFX" writes it. */
@@ -34,6 +51,16 @@ export interface WorkspaceBridge {
   /** Opens files into the collection, as if dropped onto the canvas. */
   addFiles: (files: IncomingFile[]) => Promise<void>
   listDocuments: () => WorkspaceDocument[]
+  readLayout: () => WorkspaceLayoutDocument[]
+  /** Regroups the open pages into these documents; pages left out are closed. */
+  arrangePages: (layout: WorkspaceLayoutDocument[]) => void
+  /** Swaps the whole collection for these files in one step. */
+  replaceFiles: (files: IncomingFile[]) => Promise<void>
+  readAnnotations: () => WorkspaceAnnotations
+  /** Shows these marks, elements and form values without an undo entry. */
+  showAnnotations: (annotations: WorkspaceAnnotations) => void
+  /** The source file id behind every open page, keyed by page id. */
+  readPageSources: () => Record<string, string>
 }
 
 export interface WorkspaceModule {
