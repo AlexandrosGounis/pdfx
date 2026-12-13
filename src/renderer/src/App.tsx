@@ -3,7 +3,9 @@ import type { DocEntry } from './types'
 import type { WorkspaceDocument } from './features/types'
 import { AnimatePresence } from 'framer-motion'
 import { computeLayout } from './canvas/layout'
-import { Toolbar } from './components/Toolbar'
+import { Toolbar } from './components/toolbar/Toolbar'
+import { Toast } from './components/toast/Toast'
+import { useToast } from './app/useToast'
 import { FullView } from './components/FullView'
 import { CollectionCanvas } from './components/CollectionCanvas'
 import type { CanvasHandle } from './components/Canvas'
@@ -35,8 +37,6 @@ import { useFeatureWorkspace } from './features/useFeatureWorkspace'
 import { useWorkspaceLayout } from './features/useWorkspaceLayout'
 import { useWorkspaceAnnotations } from './features/useWorkspaceAnnotations'
 
-const TOAST_MS = 4000
-
 const workspaceDocument = (doc: DocEntry): WorkspaceDocument => ({
   id: doc.id,
   name: doc.name,
@@ -47,15 +47,8 @@ export default function App(): React.JSX.Element {
   const [busy, setBusy] = useState(false)
   const [scale, setScale] = useState(1)
   const [renderVersion, setRenderVersion] = useState(0)
-  const [toast, setToast] = useState<string | null>(null)
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const { toastMessage, showToast: flash } = useToast()
   const canvasRef = useRef<CanvasHandle | null>(null)
-
-  const flash = useCallback((message: string) => {
-    if (toastTimer.current) clearTimeout(toastTimer.current)
-    setToast(message)
-    toastTimer.current = setTimeout(() => setToast(null), TOAST_MS)
-  }, [])
 
   const undoStack = useUndoStack()
   const markState = useMarks(undoStack.push)
@@ -120,6 +113,7 @@ export default function App(): React.JSX.Element {
     {
       snapshotPdfx,
       addFiles,
+      showToast: flash,
       listDocuments: () => docs.map(workspaceDocument),
       ...layoutBridge,
       ...annotationBridge
@@ -213,10 +207,10 @@ export default function App(): React.JSX.Element {
           <Toolbar
             documentCount={docs.length}
             pageCount={totalPages}
-            busy={busy}
+            isBusy={busy}
             zoom={scale}
-            aiOpen={aiOpen}
-            aiEnabled={aiEnabled}
+            isAiOpen={aiOpen}
+            isAiEnabled={aiEnabled}
             onZoomIn={() => canvasRef.current?.zoomIn()}
             onZoomOut={() => canvasRef.current?.zoomOut()}
             onZoomReset={() => canvasRef.current?.reset()}
@@ -304,7 +298,7 @@ export default function App(): React.JSX.Element {
             )}
           </AnimatePresence>
 
-          {toast && <div className="toast">{toast}</div>}
+          <Toast message={toastMessage} />
         </div>
       </AiActivityProvider>
     </FindProvider>

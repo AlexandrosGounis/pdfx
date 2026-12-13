@@ -102,14 +102,12 @@ body {
 }
 
 .toolbar-meta {
+  display: flex;
+  gap: 10px;
   margin-left: 16px;
   font-size: 12.5px;
   color: var(--ink-faint);
   font-variant-numeric: tabular-nums;
-}
-
-.toolbar-meta .dot {
-  margin: 0 6px;
 }
 
 .toolbar-spacer {
@@ -1466,33 +1464,6 @@ rect.element-hit {
   border-radius: 999px;
   padding: 4px 12px;
   box-shadow: 0 1px 6px rgba(20, 20, 24, 0.1);
-}
-
-.toast {
-  position: fixed;
-  bottom: 24px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 20;
-  font-size: 13px;
-  font-weight: 500;
-  background: var(--accent);
-  color: var(--accent-ink);
-  padding: 9px 18px;
-  border-radius: 999px;
-  box-shadow: 0 8px 28px rgba(20, 20, 24, 0.3);
-  animation: toast-in 0.2s ease;
-}
-
-@keyframes toast-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 8px);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
 }
 
 .btn.glass.ai-btn {
