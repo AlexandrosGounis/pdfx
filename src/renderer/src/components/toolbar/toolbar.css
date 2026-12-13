@@ -14,3 +14,7 @@
 .btn.glass svg {
   flex-shrink: 0;
 }
+
+.toolbar:has(.menu) {
+  z-index: 45;
+}

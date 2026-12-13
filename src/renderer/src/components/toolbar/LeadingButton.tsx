@@ -21,6 +21,7 @@ export function LeadingButton({ action, isBusy, onOpen }: LeadingButtonProps): R
       className={`btn glass${action.icon ? ' leading-icon' : ''}`}
       title={action.title}
       onClick={action.onTrigger}
+      disabled={isBusy}
     >
       {action.icon}
       {action.label}
