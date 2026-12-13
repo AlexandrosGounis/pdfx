@@ -154,8 +154,15 @@ export function useElements(pushUndo: (entry: UndoEntry) => void) {
     [applyEntry]
   )
 
+  const replaceElements = useCallback((map: ElementMap) => {
+    elementsRef.current = map
+    setElements(map)
+  }, [])
+
   return {
     elements,
+    elementsRef,
+    replaceElements,
     addInk,
     addText,
     addTexts,

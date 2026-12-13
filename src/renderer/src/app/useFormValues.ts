@@ -12,7 +12,12 @@ export function useFormValues() {
     setValues({ ...map, [sourceId]: { ...source, [fieldName]: value } })
   }, [])
 
-  return { values, valuesRef, setFieldValue }
+  const replaceValues = useCallback((map: FormValuesBySource) => {
+    valuesRef.current = map
+    setValues(map)
+  }, [])
+
+  return { values, valuesRef, setFieldValue, replaceValues }
 }
 
 export type FormState = ReturnType<typeof useFormValues>

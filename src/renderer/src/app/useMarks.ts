@@ -62,6 +62,11 @@ export function useMarks(pushUndo: (entry: UndoEntry) => void) {
     [pushUndo]
   )
 
+  const replaceMarks = useCallback((map: MarkMap) => {
+    marksRef.current = map
+    setMarks(map)
+  }, [])
+
   const applyEntry = useCallback((entry: MarkUndoEntry, direction: 'undo' | 'redo') => {
     if (entry.value === 'restore') {
       setMarks(direction === 'undo' ? entry.payload.before : entry.payload.after)
@@ -78,7 +83,17 @@ export function useMarks(pushUndo: (entry: UndoEntry) => void) {
   const applyUndo = useCallback((entry: MarkUndoEntry) => applyEntry(entry, 'undo'), [applyEntry])
   const applyRedo = useCallback((entry: MarkUndoEntry) => applyEntry(entry, 'redo'), [applyEntry])
 
-  return { marks, addMark, toggleMark, clearMarks, restoreMarks, applyUndo, applyRedo }
+  return {
+    marks,
+    marksRef,
+    replaceMarks,
+    addMark,
+    toggleMark,
+    clearMarks,
+    restoreMarks,
+    applyUndo,
+    applyRedo
+  }
 }
 
 export type MarkState = ReturnType<typeof useMarks>
