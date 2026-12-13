@@ -2,10 +2,6 @@ import { useEffect, useMemo, useRef } from 'react'
 import { registeredWorkspaceModules } from './registry'
 import type { WorkspaceBridge } from './types'
 
-/**
- * Hands registered workspace modules a stable bridge whose methods always see
- * the latest app state, and tells them when the collection changed.
- */
 export function useFeatureWorkspace(bridge: WorkspaceBridge, changeKeys: unknown[]): void {
   const latest = useRef(bridge)
   latest.current = bridge
@@ -20,7 +16,8 @@ export function useFeatureWorkspace(bridge: WorkspaceBridge, changeKeys: unknown
       replaceFiles: (files) => latest.current.replaceFiles(files),
       readAnnotations: () => latest.current.readAnnotations(),
       showAnnotations: (annotations) => latest.current.showAnnotations(annotations),
-      readPageSources: () => latest.current.readPageSources()
+      readPageSources: () => latest.current.readPageSources(),
+      showToast: (message) => latest.current.showToast(message)
     }),
     []
   )

@@ -1,0 +1,25 @@
+.toast {
+  position: fixed;
+  bottom: 24px;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: block;
+  width: fit-content;
+  max-width: calc(100vw - 32px);
+  height: 38px;
+  line-height: 38px;
+  margin-inline: auto;
+  padding: 0 20px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--accent-ink);
+  background: var(--accent);
+  box-shadow: 0 8px 28px rgba(20, 20, 24, 0.3);
+  pointer-events: none;
+  will-change: transform, opacity;
+}

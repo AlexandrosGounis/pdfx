@@ -1,0 +1,20 @@
+.btn.glass.leading-icon,
+.btn.glass.trailing-icon {
+  gap: 6px;
+}
+
+.btn.glass.leading-icon {
+  padding-left: 11px;
+}
+
+.btn.glass.trailing-icon {
+  padding-right: 12px;
+}
+
+.btn.glass svg {
+  flex-shrink: 0;
+}
+
+.toolbar:has(.menu) {
+  z-index: 45;
+}
